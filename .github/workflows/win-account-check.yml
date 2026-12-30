@@ -883,6 +883,12 @@ jobs:
                 logEvent('tui/exit_cmd', { convId, paneKey })
                 process.exit(0)
               }
+              if (text === 'HOLD_BUSY') {
+                logEvent('tui/hold_busy', { convId, paneKey })
+                runAgyHook('PreInvocation', { conversation_id: convId, model, lastUserInput: text })
+                process.stdout.write(`TUI_BUSY account=${startupAccount} conv=${convId}\n`)
+                return
+              }
               turnNum += 1
               const { cfg } = getAccountCfg()
               const hitLimit =
@@ -961,6 +967,17 @@ jobs:
 
           if (args.includes('--version') || args.includes('-v') || args.includes('-V')) {
             process.stdout.write('codex-cli 0.177.3\n')
+            process.exit(0)
+          }
+          if (args.includes('--help') || args.includes('-h')) {
+            process.stdout.write('codex standin usage: codex [resume <id>]\n')
+            process.exit(0)
+          }
+          if (args[0] === 'features') {
+            process.stdout.write('shell_snapshot true\n')
+            process.exit(0)
+          }
+          if (args.includes('app-server')) {
             process.exit(0)
           }
 
@@ -1124,6 +1141,10 @@ jobs:
             process.stdout.write('2.1.354 (Claude Code)\n')
             process.exit(0)
           }
+          if (args.includes('--help') || args.includes('-h')) {
+            process.stdout.write('claude standin usage: claude [--resume <id>]\n')
+            process.exit(0)
+          }
 
           const HOME = process.env.USERPROFILE || process.env.HOME || ''
           const configDir = process.env.CLAUDE_CONFIG_DIR || join(HOME, '.claude')
@@ -1252,6 +1273,12 @@ jobs:
               if (text === 'QA_EXIT') {
                 logEvent('claude/exit_cmd')
                 process.exit(0)
+              }
+              if (text === 'HOLD_BUSY') {
+                logEvent('claude/hold_busy')
+                runClaudeHook('UserPromptSubmit', { prompt: text })
+                process.stdout.write(`CLAUDE_BUSY account=${account} conv=${sessionId}\n`)
+                return
               }
               logEvent('claude/prompt', { text: text.slice(0, 200) })
               appendTranscript('user', text)
@@ -2366,11 +2393,18 @@ jobs:
               await env.writePty(tLive.ptyId, 'K1_SEED_LIVE', true)
               await env.waitScreen(tLive.ptyId, /TUI_REPLY account=a.*K1_SEED_LIVE/, 15_000)
 
-              // --- K1a: Switch by hand (Ask dialog opens while all 3 are live) ---
+              // Mark all 3 agy sessions busy so smart switch opens the Ask dialog/toast before restarting
+              for (const t of [tShell, tEditor, tLive]) {
+                await env.writePty(t.ptyId, 'HOLD_BUSY', true)
+                await env.waitScreen(t.ptyId, /TUI_BUSY account=a/, 12_000)
+              }
+              await sleep(600)
+
+              // --- K1a: Switch by hand (Ask dialog/toast opens while all 3 are live & busy) ---
               await env.clickAccountInUsageMenu('Antigravity', 'Account B')
-              const restartBtn = env.page.locator('[role="dialog"] button, [data-sonner-toast] button').filter({ hasText: /^Restart/i }).first()
+              const restartBtn = env.page.locator('[role="dialog"] button:visible, [data-sonner-toast] button:visible').filter({ hasText: /^Restart/i }).first()
               await restartBtn.waitFor({ state: 'visible', timeout: 15_000 })
-              const dialogText = await env.page.locator('[role="dialog"]').last().innerText().catch(() => '')
+              const dialogText = await env.page.locator('[role="dialog"]:visible, [data-sonner-toast]:visible').last().innerText().catch(() => '')
 
               // Before clicking Restart: quit agy in tShell -> type unsent command; quit agy in tEditor -> launch editor.exe with unsaved text
               await env.writePty(tShell.ptyId, 'QA_EXIT', true)
@@ -2404,17 +2438,17 @@ jobs:
               )
               await sleep(1500)
               const ptysAfterManual = await env.getPtys()
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
               const shellPtyAfter = ptysAfterManual.find((p) => p.paneKey === tShell.paneKey)
               const editorPtyAfter = ptysAfterManual.find((p) => p.paneKey === tEditor.paneKey)
               const livePtyAfter = ptysAfterManual.find((p) => p.paneKey === tLive.paneKey)
               const manualToasts = await env.getToasts()
 
               // Prove editor still receives live keystrokes and shell still holds unsaved text
-          END_FIXTURE
-      - name: Prepare desktop fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END_FIXTURE'
               const editorAliveAfterManual = isPidAlive(editorPid)
               await env.writePty(tEditor.ptyId, 'Z', false)
               await sleep(500)
@@ -2698,19 +2732,12 @@ jobs:
               result.pathProof = pathProof
 
               // --- K3a: Codex ---
-              const cLive = await env.launchTerminalAgent('codex')
-              const evCLiveA = await env.waitLogEvent(env.codexLogPath, (e) => e.event === 'codex/start' && e.paneKey === cLive.paneKey && e.account === 'acct_fake_a', 25_000)
-              if (!evCLiveA.hit) throw new Error('cLive did not start codex on acct_fake_a')
-              await env.writePty(cLive.ptyId, 'K3_CODEX_ALPHA', true)
-              await env.waitScreen(cLive.ptyId, /CODEX_REPLY account=acct_fake_a.*K3_CODEX_ALPHA/, 15_000)
-
+              // Launch cShell first, then cLive second so cLive is the focused visible tab
               const cShell = await env.launchTerminalAgent('codex')
               const evCShellA = await env.waitLogEvent(env.codexLogPath, (e) => e.event === 'codex/start' && e.paneKey === cShell.paneKey && e.account === 'acct_fake_a', 25_000)
               if (!evCShellA.hit) throw new Error('cShell did not start codex on acct_fake_a')
               await env.writePty(cShell.ptyId, 'K3_CODEX_SHELL_SEED', true)
               await env.waitScreen(cShell.ptyId, /CODEX_REPLY account=acct_fake_a.*K3_CODEX_SHELL_SEED/, 15_000)
-
-              result.terminalHost = env.proveTerminalHost()
 
               // Exit Codex in cShell so a shell is in front
               await env.writePty(cShell.ptyId, 'QA_EXIT', true)
@@ -2719,10 +2746,18 @@ jobs:
               await env.writePty(cShell.ptyId, 'echo CODEX_SHELL_SAFE', false)
               await sleep(500)
 
+              const cLive = await env.launchTerminalAgent('codex')
+              const evCLiveA = await env.waitLogEvent(env.codexLogPath, (e) => e.event === 'codex/start' && e.paneKey === cLive.paneKey && e.account === 'acct_fake_a', 25_000)
+              if (!evCLiveA.hit) throw new Error('cLive did not start codex on acct_fake_a')
+              await env.writePty(cLive.ptyId, 'K3_CODEX_ALPHA', true)
+              await env.waitScreen(cLive.ptyId, /CODEX_REPLY account=acct_fake_a.*K3_CODEX_ALPHA/, 15_000)
+
+              result.terminalHost = env.proveTerminalHost()
+
               // Switch Codex by hand to fake-acct-b
               const codexIdxBefore = readJsonl(env.codexLogPath).length
               await env.page.evaluate(() => window.api.codexAccounts.select({ accountId: 'fake-acct-b', runtime: 'host' }))
-              const codexRestartBtn = env.page.locator('[role="dialog"] button, [data-sonner-toast] button').filter({ hasText: /^Restart/i }).first()
+              const codexRestartBtn = env.page.locator('button:visible').filter({ hasText: /^Restart/i }).first()
               await codexRestartBtn.waitFor({ state: 'visible', timeout: 15_000 })
               await codexRestartBtn.click({ force: true })
 
@@ -2741,6 +2776,11 @@ jobs:
                 await env.writePty(cLivePtyAfter.id, 'K3_CODEX_BRAVO', true)
                 codexBravoReply = (await env.waitScreen(cLivePtyAfter.id, /CODEX_REPLY account=acct_fake_b.*K3_CODEX_BRAVO/, 15_000)).matched
               }
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
               const cShellScreen = await env.getScreenText(cShell.ptyId)
 
               const codexPass =
@@ -2752,11 +2792,6 @@ jobs:
               result.codex = {
                 pass: codexPass,
                 origSessionId: evCLiveA.hit.sessionId,
-          END_FIXTURE
-      - name: Prepare desktop fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END_FIXTURE'
                 resumedSessionId: evCLiveB.hit?.sessionId || null,
                 resumed: Boolean(evCLiveB.hit?.resumed),
                 newAccount: evCLiveB.hit?.account || null,
@@ -2778,10 +2813,17 @@ jobs:
               await env.writePty(clShell.ptyId, 'K3_CLAUDE_SHELL_SEED', true)
               await env.waitScreen(clShell.ptyId, /CLAUDE_REPLY account=claude-a@example\.invalid.*K3_CLAUDE_SHELL_SEED/, 15_000)
 
+              // Mark both Claude sessions busy so smart switch opens the Ask dialog/toast before restarting
+              for (const t of [clLive, clShell]) {
+                await env.writePty(t.ptyId, 'HOLD_BUSY', true)
+                await env.waitScreen(t.ptyId, /CLAUDE_BUSY account=claude-a@example\.invalid/, 12_000)
+              }
+              await sleep(600)
+
               // Switch Claude by hand via Usage menu -> Claude -> Claude Account B
               await env.clearToasts()
               await env.clickAccountInUsageMenu('Claude', 'Claude Account B')
-              const claudeRestartBtn = env.page.locator('[role="dialog"] button, [data-sonner-toast] button').filter({ hasText: /^Restart/i }).first()
+              const claudeRestartBtn = env.page.locator('[role="dialog"] button:visible, [data-sonner-toast] button:visible').filter({ hasText: /^Restart/i }).first()
               await claudeRestartBtn.waitFor({ state: 'visible', timeout: 15_000 })
 
               // Quit Claude in clShell so a shell is in front before clicking Restart
@@ -2929,6 +2971,8 @@ jobs:
                 const ptyMapBefore = Object.fromEntries(panes.map((p) => [p.paneKey, ptysBefore.find((x) => x.paneKey === p.paneKey)?.id]))
                 const preIdx = readJsonl(env.agyLogPath).length
 
+                let triggerReason = 'at_once'
+                let extraDelayMs = 0
                 if (mode === 'at_once') {
                   // Fire A and B at once without awaiting A first
                   const pA = env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.a })
@@ -2936,25 +2980,28 @@ jobs:
                   const pB = env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b })
                   await Promise.all([pA, pB])
                 } else {
-                  // Fire A, wait until first restart is actively under way (a PTY ID changes or an agy exits), then fire B
+                  // Fire A, wait until new PTY(s) have spawned (first restart actively under way), then wait staggered delay into new shell startup before firing B
+                  const delays = [100, 400, 800, 1200, 1600]
+                  extraDelayMs = delays[(r - 1) % delays.length]
                   const pA = env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.a })
-                  let triggerReason = 'timeout'
-                  const watchEnd = Date.now() + 3000
+                  triggerReason = 'timeout'
+                  const watchEnd = Date.now() + 8000
                   while (Date.now() < watchEnd) {
                     const curPtys = await env.getPtys()
-                    const changed = panes.some((p) => {
+                    const changedCount = panes.filter((p) => {
                       const cur = curPtys.find((x) => x.paneKey === p.paneKey)?.id
                       return cur && cur !== ptyMapBefore[p.paneKey]
-                    })
-                    const evs = readJsonl(env.agyLogPath).slice(preIdx)
-                    const exited = evs.some((e) => e.event === 'exit' || e.event === 'signal')
-                    if (changed) { triggerReason = 'pty_changed'; break }
-                    if (exited) { triggerReason = 'agy_exited'; break }
-                    await sleep(50)
+                    }).length
+                    if (changedCount > 0) {
+                      triggerReason = `pty_changed:${changedCount}`
+                      break
+                    }
+                    await sleep(40)
                   }
+                  if (extraDelayMs > 0) await sleep(extraDelayMs)
                   const pB = env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b })
                   await Promise.all([pA, pB])
-                  log(`K4 ${tag} second switch triggered on: ${triggerReason}`)
+                  log(`K4 ${tag} second switch triggered on: ${triggerReason} +${extraDelayMs}ms`)
                 }
 
                 // Wait until all 3 panes have restarted at least once and settled (quiet for 4.5s)
@@ -3009,6 +3056,8 @@ jobs:
                 return {
                   round: r,
                   mode,
+                  triggerReason,
+                  extraDelayMs,
                   pass: roundPass,
                   selectedAfter: idToSub[listAfter.selectedAccountId] || listAfter.selectedAccountId,
                   activeAfter: idToSub[listAfter.activeAccountId] || listAfter.activeAccountId,
@@ -3063,6 +3112,11 @@ jobs:
                 caseName: 'k5k7',
                 accounts: {
                   a: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
                   b: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
                   c: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
                   d: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd }
@@ -3081,11 +3135,6 @@ jobs:
                   selected: idToSub[s.selectedAccountId] || s.selectedAccountId,
                   active: idToSub[s.activeAccountId] || s.activeAccountId,
                   names: Object.fromEntries((s.accounts || []).map((x) => [x.subject, x.displayName || null])),
-          END_FIXTURE
-      - name: Prepare desktop fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END_FIXTURE'
                   signedOut: Boolean(s.chatAgySignedOut),
                   cred: readCredMan()
                 }

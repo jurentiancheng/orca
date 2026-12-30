@@ -1,0 +1,384 @@
+name: Terminal editor check
+
+on:
+  push:
+    branches:
+      - 'term-editor-check-*'
+
+permissions:
+  contents: read
+
+env:
+  HEAD_SHA: 33f725617a387df775cfdbd8f18c257653a43add
+  BASE_SHA: ff75bce7bd6b9ccbefe9dd8d1d35975afbe0a6ec
+  HOURLY_TAG: v1.4.328-hourly.202612301301
+
+jobs:
+  mac-check:
+    name: Mac terminal check
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Stage harness and checkout exact head
+        run: |
+          mkdir -p "$RUNNER_TEMP/qa-work/results" "$RUNNER_TEMP/qa-work/harness"
+          cp -R .check-harness/. "$RUNNER_TEMP/qa-work/harness/"
+          git checkout --detach "$HEAD_SHA"
+          git rev-parse HEAD
+
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          restore-xterm-build: 'true'
+          native-runtime: electron
+          persist-native-cache: 'false'
+          cache-electron-package: 'true'
+
+      - name: Install real agent npm packages
+        run: |
+          mkdir -p "$RUNNER_TEMP/qa-work/npm-tools"
+          npm --prefix "$RUNNER_TEMP/qa-work/npm-tools" install --no-audit --no-fund @anthropic-ai/claude-code @openai/codex
+          "$RUNNER_TEMP/qa-work/npm-tools/node_modules/.bin/claude" --version | tee "$RUNNER_TEMP/qa-work/results/versions.txt"
+          "$RUNNER_TEMP/qa-work/npm-tools/node_modules/.bin/codex" --version | tee -a "$RUNNER_TEMP/qa-work/results/versions.txt"
+
+      - name: Download packaged Mac terminal host
+        run: |
+          mkdir -p "$RUNNER_TEMP/qa-work/pkg"
+          ZIP="Orca-1.4.328-hourly.202612301301-arm64-mac.zip"
+          curl -fsSL -o "$RUNNER_TEMP/qa-work/pkg/$ZIP" "https://github.com/stablyai/orca-hourly/releases/download/$HOURLY_TAG/$ZIP"
+          unzip -q "$RUNNER_TEMP/qa-work/pkg/$ZIP" "Orca.app/Contents/Resources/bin/orca-terminal-host" -d "$RUNNER_TEMP/qa-work/pkg/unpacked"
+          HOST_BIN="$GITHUB_WORKSPACE/native/orca-terminal-host/.build/darwin-arm64/orca-terminal-host"
+          mkdir -p "$(dirname "$HOST_BIN")"
+          cp "$RUNNER_TEMP/qa-work/pkg/unpacked/Orca.app/Contents/Resources/bin/orca-terminal-host" "$HOST_BIN"
+          chmod +x "$HOST_BIN"
+          shasum -a 256 "$RUNNER_TEMP/qa-work/pkg/$ZIP" "$HOST_BIN" | tee "$RUNNER_TEMP/qa-work/results/checksums.txt"
+          HOST_SHA=$(shasum -a 256 "$HOST_BIN" | awk '{print $1}')
+          echo "TERM_HOST_BIN=$HOST_BIN" >> "$GITHUB_ENV"
+          echo "TERM_HOST_SHA=$HOST_SHA" >> "$GITHUB_ENV"
+
+      - name: Build head and merge-base E2E outputs
+        env:
+          VITE_EXPOSE_STORE: 'true'
+          ORCA_CI_MAIN_SOURCEMAPS: '0'
+        run: |
+          pnpm run build:electron-vite:parallel --mode e2e
+          cp -R out "$RUNNER_TEMP/qa-work/out-head"
+          git checkout --detach "$BASE_SHA"
+          pnpm run build:electron-vite:parallel --mode e2e
+          cp -R out "$RUNNER_TEMP/qa-work/out-base"
+          git checkout --detach "$HEAD_SHA"
+          rm -rf out && cp -R "$RUNNER_TEMP/qa-work/out-head" out
+
+      - name: Configure macOS firewall for group 12
+        run: |
+          cat > "$RUNNER_TEMP/qa-work/pf.conf" <<'EOF'
+          pass quick on lo0 all flags S/SA keep state
+          block return out quick proto tcp all group = 12
+          block return out quick proto udp all group = 12
+          EOF
+          sudo pfctl -f "$RUNNER_TEMP/qa-work/pf.conf"
+          sudo pfctl -e || true
+          sudo pfctl -s rules | tee "$RUNNER_TEMP/qa-work/results/firewall.txt"
+          set +e
+          sudo -u runner -g "#12" curl --max-time 5 -sS https://example.com >/dev/null 2>&1
+          RC=$?
+          set -e
+          echo "Blocked probe exit code for group 12: $RC" | tee -a "$RUNNER_TEMP/qa-work/results/firewall.txt"
+          test "$RC" -ne 0
+          curl --max-time 5 -sfI https://example.com >/dev/null
+          echo "Runner outbound still online" | tee -a "$RUNNER_TEMP/qa-work/results/firewall.txt"
+
+      - name: Run Mac suite
+        run: |
+          sudo -u runner -g "#12" env \
+            PATH="$PATH" \
+            CHECK_WORKTREE="$GITHUB_WORKSPACE" \
+            CHECK_WORK_DIR="$RUNNER_TEMP/qa-work" \
+            CHECK_HARNESS_DIR="$RUNNER_TEMP/qa-work/harness" \
+            CHECK_OUT_DIR="$RUNNER_TEMP/qa-work/results" \
+            CHECK_NPM_TOOLS_DIR="$RUNNER_TEMP/qa-work/npm-tools" \
+            CHECK_HEAD_OUT_DIR="$RUNNER_TEMP/qa-work/out-head" \
+            CHECK_BASE_OUT_DIR="$RUNNER_TEMP/qa-work/out-base" \
+            CHECK_TERM_HOST_BIN="$TERM_HOST_BIN" \
+            CHECK_TERM_HOST_SHA="$TERM_HOST_SHA" \
+            CHECK_HEAD_SHA="$HEAD_SHA" \
+            CHECK_BASE_SHA="$BASE_SHA" \
+            node "$RUNNER_TEMP/qa-work/harness/run-suite.mjs" | tee "$RUNNER_TEMP/qa-work/results/suite.log"
+
+      - name: Disable firewall
+        if: always()
+        run: sudo pfctl -d || true
+
+      - name: Upload Mac results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-mac
+          path: ${{ runner.temp }}/qa-work/results
+          retention-days: 1
+
+  windows-check:
+    name: Windows terminal check
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Stage harness and checkout exact head
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\qa-work\results","$env:RUNNER_TEMP\qa-work\harness" | Out-Null
+          Copy-Item -Recurse -Force ".check-harness\*" "$env:RUNNER_TEMP\qa-work\harness\"
+          git checkout --detach "$env:HEAD_SHA"
+          git rev-parse HEAD
+
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          restore-xterm-build: 'true'
+          native-runtime: electron
+          persist-native-cache: 'false'
+          cache-electron-package: 'true'
+
+      - name: Install real agent npm packages
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\qa-work\npm-tools" | Out-Null
+          npm --prefix "$env:RUNNER_TEMP\qa-work\npm-tools" install --no-audit --no-fund @anthropic-ai/claude-code @openai/codex
+          & "$env:RUNNER_TEMP\qa-work\npm-tools\node_modules\.bin\claude.cmd" --version | Tee-Object -FilePath "$env:RUNNER_TEMP\qa-work\results\versions.txt"
+          & "$env:RUNNER_TEMP\qa-work\npm-tools\node_modules\.bin\codex.cmd" --version | Tee-Object -Append -FilePath "$env:RUNNER_TEMP\qa-work\results\versions.txt"
+
+      - name: Download packaged Windows terminal host
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\qa-work\pkg" | Out-Null
+          $setup = "$env:RUNNER_TEMP\qa-work\pkg\orca-windows-setup.exe"
+          curl.exe -fsSL -o $setup "https://github.com/stablyai/orca-hourly/releases/download/$env:HOURLY_TAG/orca-windows-setup.exe"
+          & 7z x -y $setup "-o$env:RUNNER_TEMP\qa-work\pkg\s1" '$PLUGINSDIR\app-64.7z' | Out-Null
+          & 7z x -y "$env:RUNNER_TEMP\qa-work\pkg\s1\`$PLUGINSDIR\app-64.7z" "-o$env:RUNNER_TEMP\qa-work\pkg\s2" 'resources\bin\orca-terminal-host.exe' | Out-Null
+          $hostBin = "$env:GITHUB_WORKSPACE\native\orca-terminal-host\.build\win32-x64\orca-terminal-host.exe"
+          New-Item -ItemType Directory -Force -Path (Split-Path $hostBin) | Out-Null
+          Copy-Item -Force "$env:RUNNER_TEMP\qa-work\pkg\s2\resources\bin\orca-terminal-host.exe" $hostBin
+          $h1 = (Get-FileHash -Algorithm SHA256 $setup).Hash.ToLower()
+          $h2 = (Get-FileHash -Algorithm SHA256 $hostBin).Hash.ToLower()
+          "$h1  orca-windows-setup.exe`n$h2  orca-terminal-host.exe" | Tee-Object -FilePath "$env:RUNNER_TEMP\qa-work\results\checksums.txt"
+          "TERM_HOST_BIN=$hostBin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "TERM_HOST_SHA=$h2" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Build head and merge-base E2E outputs
+        shell: pwsh
+        env:
+          VITE_EXPOSE_STORE: 'true'
+          ORCA_CI_MAIN_SOURCEMAPS: '0'
+        run: |
+          pnpm run build:electron-vite:parallel --mode e2e
+          Copy-Item -Recurse -Force out "$env:RUNNER_TEMP\qa-work\out-head"
+          git checkout --detach "$env:BASE_SHA"
+          pnpm run build:electron-vite:parallel --mode e2e
+          Copy-Item -Recurse -Force out "$env:RUNNER_TEMP\qa-work\out-base"
+          git checkout --detach "$env:HEAD_SHA"
+          Remove-Item -Recurse -Force out
+          Copy-Item -Recurse -Force "$env:RUNNER_TEMP\qa-work\out-head" out
+
+      - name: Configure Windows firewall
+        shell: pwsh
+        run: |
+          $remoteNonLoopback = '0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255'
+          $electronExe = "$env:GITHUB_WORKSPACE\node_modules\electron\dist\electron.exe"
+          $claudeExe = (Get-ChildItem "$env:RUNNER_TEMP\qa-work\npm-tools\node_modules\@anthropic-ai\claude-code" -Recurse -Filter "claude.exe" | Select-Object -First 1).FullName
+          $codexExe = (Get-ChildItem "$env:RUNNER_TEMP\qa-work\npm-tools\node_modules\@openai" -Recurse -Filter "codex.exe" | Where-Object { $_.FullName -like '*vendor*' } | Select-Object -First 1).FullName
+          netsh advfirewall set allprofiles state on | Out-Null
+          $targets = @(
+            @{ Name = 'TermCheck-Electron'; Prog = $electronExe },
+            @{ Name = 'TermCheck-Host'; Prog = $env:TERM_HOST_BIN },
+            @{ Name = 'TermCheck-Claude'; Prog = $claudeExe },
+            @{ Name = 'TermCheck-Codex'; Prog = $codexExe }
+          )
+          foreach ($t in $targets) {
+            if ($t.Prog -and (Test-Path $t.Prog)) {
+              netsh advfirewall firewall add rule name="$($t.Name)" dir=out action=block program="$($t.Prog)" remoteip=$remoteNonLoopback | Out-Null
+            }
+          }
+          # Prove firewall blocks a test binary while runner remains online.
+          $probeCurl = "$env:RUNNER_TEMP\qa-work\probe-curl.exe"
+          Copy-Item -Force "C:\Windows\System32\curl.exe" $probeCurl
+          netsh advfirewall firewall add rule name="TermCheck-Probe" dir=out action=block program="$probeCurl" remoteip=$remoteNonLoopback | Out-Null
+          netsh advfirewall firewall show rule name="TermCheck-Electron" | Tee-Object -FilePath "$env:RUNNER_TEMP\qa-work\results\firewall.txt"
+          & $probeCurl --max-time 5 -sS https://example.com 2>&1 | Out-Null
+          $rc = $LASTEXITCODE
+          "Blocked curl exit code: $rc" | Tee-Object -Append -FilePath "$env:RUNNER_TEMP\qa-work\results\firewall.txt"
+          if ($rc -eq 0) { throw "Firewall probe unexpectedly succeeded" }
+
+      - name: Run Windows suite
+        shell: pwsh
+        env:
+          CHECK_WORKTREE: ${{ github.workspace }}
+          CHECK_WORK_DIR: ${{ runner.temp }}\qa-work
+          CHECK_HARNESS_DIR: ${{ runner.temp }}\qa-work\harness
+          CHECK_OUT_DIR: ${{ runner.temp }}\qa-work\results
+          CHECK_NPM_TOOLS_DIR: ${{ runner.temp }}\qa-work\npm-tools
+          CHECK_HEAD_OUT_DIR: ${{ runner.temp }}\qa-work\out-head
+          CHECK_BASE_OUT_DIR: ${{ runner.temp }}\qa-work\out-base
+          CHECK_TERM_HOST_BIN: ${{ env.TERM_HOST_BIN }}
+          CHECK_TERM_HOST_SHA: ${{ env.TERM_HOST_SHA }}
+          CHECK_HEAD_SHA: ${{ env.HEAD_SHA }}
+          CHECK_BASE_SHA: ${{ env.BASE_SHA }}
+        run: |
+          node "$env:RUNNER_TEMP\qa-work\harness\run-suite.mjs" 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\qa-work\results\suite.log"
+
+      - name: Upload Windows results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-windows
+          path: ${{ runner.temp }}\qa-work\results
+          retention-days: 1
+
+  linux-check:
+    name: Linux terminal check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Stage harness and checkout exact head
+        run: |
+          mkdir -p "$RUNNER_TEMP/qa-work/results" "$RUNNER_TEMP/qa-work/harness"
+          cp -R .check-harness/. "$RUNNER_TEMP/qa-work/harness/"
+          git checkout --detach "$HEAD_SHA"
+          git rev-parse HEAD
+
+      - name: Install Linux runtime packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus libsecret-tools python3-dbus python3-gi xvfb vim iptables
+
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          restore-xterm-build: 'true'
+          native-runtime: electron
+          persist-native-cache: 'false'
+          cache-electron-package: 'true'
+
+      - name: Install real agent npm packages
+        run: |
+          mkdir -p "$RUNNER_TEMP/qa-work/npm-tools"
+          npm --prefix "$RUNNER_TEMP/qa-work/npm-tools" install --no-audit --no-fund @anthropic-ai/claude-code @openai/codex
+          "$RUNNER_TEMP/qa-work/npm-tools/node_modules/.bin/claude" --version | tee "$RUNNER_TEMP/qa-work/results/versions.txt"
+          "$RUNNER_TEMP/qa-work/npm-tools/node_modules/.bin/codex" --version | tee -a "$RUNNER_TEMP/qa-work/results/versions.txt"
+
+      - name: Download packaged Linux terminal host
+        run: |
+          mkdir -p "$RUNNER_TEMP/qa-work/pkg"
+          DEB="orca-ide_1.4.328-hourly.202612301301_amd64.deb"
+          curl -fsSL -o "$RUNNER_TEMP/qa-work/pkg/$DEB" "https://github.com/stablyai/orca-hourly/releases/download/$HOURLY_TAG/$DEB"
+          dpkg-deb -x "$RUNNER_TEMP/qa-work/pkg/$DEB" "$RUNNER_TEMP/qa-work/pkg/unpacked"
+          SRC_HOST=$(find "$RUNNER_TEMP/qa-work/pkg/unpacked" -name orca-terminal-host -type f | head -n 1)
+          test -x "$SRC_HOST"
+          HOST_BIN="$GITHUB_WORKSPACE/native/orca-terminal-host/.build/linux-x64-glibc/orca-terminal-host"
+          mkdir -p "$(dirname "$HOST_BIN")"
+          cp "$SRC_HOST" "$HOST_BIN"
+          chmod +x "$HOST_BIN"
+          cmp "$SRC_HOST" "$HOST_BIN"
+          sha256sum "$RUNNER_TEMP/qa-work/pkg/$DEB" "$HOST_BIN" | tee "$RUNNER_TEMP/qa-work/results/checksums.txt"
+          HOST_SHA=$(sha256sum "$HOST_BIN" | awk '{print $1}')
+          echo "TERM_HOST_BIN=$HOST_BIN" >> "$GITHUB_ENV"
+          echo "TERM_HOST_SHA=$HOST_SHA" >> "$GITHUB_ENV"
+
+      - name: Build head and merge-base E2E outputs
+        env:
+          VITE_EXPOSE_STORE: 'true'
+          ORCA_CI_MAIN_SOURCEMAPS: '0'
+        run: |
+          pnpm run build:electron-vite:parallel --mode e2e
+          cp -R out "$RUNNER_TEMP/qa-work/out-head"
+          git checkout --detach "$BASE_SHA"
+          pnpm run build:electron-vite:parallel --mode e2e
+          cp -R out "$RUNNER_TEMP/qa-work/out-base"
+          git checkout --detach "$HEAD_SHA"
+          rm -rf out && cp -R "$RUNNER_TEMP/qa-work/out-head" out
+
+      - name: Configure Linux firewall, private session bus, in-memory secret service, and Xvfb
+        run: |
+          sudo groupadd -f qa_isolated
+          sudo usermod -a -G qa_isolated runner
+          GID_ISO=$(getent group qa_isolated | cut -d: -f3)
+          sudo iptables -A OUTPUT -m owner --gid-owner "$GID_ISO" ! -o lo -j REJECT
+          sudo ip6tables -A OUTPUT -m owner --gid-owner "$GID_ISO" ! -o lo -j REJECT || true
+          sudo iptables -L OUTPUT -n -v | tee "$RUNNER_TEMP/qa-work/results/firewall.txt"
+          set +e
+          sudo -u runner -g qa_isolated curl --max-time 5 -sS https://example.com >/dev/null 2>&1
+          RC=$?
+          set -e
+          echo "Blocked probe exit code for qa_isolated: $RC" | tee -a "$RUNNER_TEMP/qa-work/results/firewall.txt"
+          test "$RC" -ne 0
+          curl --max-time 5 -sfI https://example.com >/dev/null
+          echo "Runner outbound still online" | tee -a "$RUNNER_TEMP/qa-work/results/firewall.txt"
+
+          mkdir -p "$RUNNER_TEMP/qa-work/run"
+          BUS_ADDR="unix:path=$RUNNER_TEMP/qa-work/run/bus"
+          dbus-daemon --session --nofork --address="$BUS_ADDR" </dev/null >"$RUNNER_TEMP/qa-work/results/dbus.log" 2>&1 &
+          DBUS_PID=$!
+          echo "$DBUS_PID" > "$RUNNER_TEMP/qa-work/run/dbus.pid"
+          for i in $(seq 1 30); do [ -S "$RUNNER_TEMP/qa-work/run/bus" ] && break; sleep 0.1; done
+
+          DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" python3 "$RUNNER_TEMP/qa-work/harness/mem-secrets.py" >"$RUNNER_TEMP/qa-work/results/secret-service.log" 2>&1 &
+          SEC_PID=$!
+          echo "$SEC_PID" > "$RUNNER_TEMP/qa-work/run/sec.pid"
+          for i in $(seq 1 30); do grep -q READY "$RUNNER_TEMP/qa-work/results/secret-service.log" && break; sleep 0.1; done
+
+          busctl --address="$BUS_ADDR" --no-pager --no-legend list | tee "$RUNNER_TEMP/qa-work/results/busctl.txt"
+          awk -v p="$DBUS_PID" '$1=="org.freedesktop.DBus" && $2==p{ok=1}END{exit !ok}' "$RUNNER_TEMP/qa-work/results/busctl.txt"
+          awk -v p="$SEC_PID" '$1=="org.freedesktop.secrets" && $2==p{ok=1}END{exit !ok}' "$RUNNER_TEMP/qa-work/results/busctl.txt"
+          printf 'probe-ok' | DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" secret-tool store --label="probe" app probe key k
+          GOT=$(DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" secret-tool lookup app probe key k)
+          test "$GOT" = "probe-ok"
+          DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" secret-tool clear app probe key k
+
+          Xvfb :99 -screen 0 1440x960x24 -nolisten tcp </dev/null >"$RUNNER_TEMP/qa-work/results/xvfb.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/qa-work/run/xvfb.pid"
+          sleep 0.5
+          echo "BUS_ADDR=$BUS_ADDR" >> "$GITHUB_ENV"
+
+      - name: Run Linux suite
+        run: |
+          sudo -u runner -g qa_isolated env \
+            PATH="$PATH" \
+            DISPLAY=":99" \
+            DBUS_SESSION_BUS_ADDRESS="$BUS_ADDR" \
+            XDG_RUNTIME_DIR="$RUNNER_TEMP/qa-work/run" \
+            CHECK_WORKTREE="$GITHUB_WORKSPACE" \
+            CHECK_WORK_DIR="$RUNNER_TEMP/qa-work" \
+            CHECK_HARNESS_DIR="$RUNNER_TEMP/qa-work/harness" \
+            CHECK_OUT_DIR="$RUNNER_TEMP/qa-work/results" \
+            CHECK_NPM_TOOLS_DIR="$RUNNER_TEMP/qa-work/npm-tools" \
+            CHECK_HEAD_OUT_DIR="$RUNNER_TEMP/qa-work/out-head" \
+            CHECK_BASE_OUT_DIR="$RUNNER_TEMP/qa-work/out-base" \
+            CHECK_TERM_HOST_BIN="$TERM_HOST_BIN" \
+            CHECK_TERM_HOST_SHA="$TERM_HOST_SHA" \
+            CHECK_HEAD_SHA="$HEAD_SHA" \
+            CHECK_BASE_SHA="$BASE_SHA" \
+            node "$RUNNER_TEMP/qa-work/harness/run-suite.mjs" | tee "$RUNNER_TEMP/qa-work/results/suite.log"
+
+      - name: Cleanup Linux services
+        if: always()
+        run: |
+          for f in xvfb.pid sec.pid dbus.pid; do
+            if [ -f "$RUNNER_TEMP/qa-work/run/$f" ]; then
+              kill "$(cat "$RUNNER_TEMP/qa-work/run/$f")" 2>/dev/null || true
+            fi
+          done
+
+      - name: Upload Linux results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-linux
+          path: ${{ runner.temp }}/qa-work/results
+          retention-days: 1

@@ -16,7 +16,7 @@ jobs:
           - { label: Mac, os: macos-15 }
           - { label: Linux before the change, os: ubuntu-24.04, before: b0c8a45b577 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 25
     env:
       ORCA_BACKGROUND_LAUNCH: '1'
       ORCA_TELEMETRY_DISABLED: '1'

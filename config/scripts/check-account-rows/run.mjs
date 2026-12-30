@@ -24,7 +24,7 @@ const all = names.map((_, i) => `c${String(i).padStart(2, '0')}`)
 let ids = all, inUse = 'c11'
 const NAME = '[a-z]+\\.[a-z]+@'
 fs.mkdirSync(path.join(root, 'shots'), { recursive: true })
-execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-keyout', path.join(root, 'k.pem'), '-out', path.join(root, 'c.pem'), '-subj', '/CN=check'], { stdio: 'ignore' })
+execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-keyout', path.join(root, 'k.pem'), '-out', path.join(root, 'c.pem'), '-subj', "/CN=check"], { stdio: 'ignore' })
 
 // Every host answers here. Saved accounts' numbers wait until a case lets them through.
 const gate = { open: false, answered: 0, log: [] }
@@ -79,7 +79,7 @@ function seed(run, workspace) {
 }
 
 async function launch(name) {
-  ids = /^grow/.test(name) ? all.slice(0, 4) : all; inUse = /^grow/.test(name) ? 'c01' : 'c11'
+  ids = /^grow/.test(name) ? all.slice(0, 4) : all; inUse = /^grow/.test(name) ? 'c01' : /^hold/.test(name) ? 'c00' : 'c11'
   Object.assign(gate, { open: false, answered: 0, log: [] })
   const s = seed(path.join(root, name)), port = await new Promise((r) => { const p = net.createServer().listen(0, '127.0.0.1', () => { const n = p.address().port; p.close(() => r(n)) }) })
   const keep = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(SystemRoot|SystemDrive|windir|ComSpec|PATHEXT|ProgramFiles|ProgramFiles\(x86\)|ProgramData|NUMBER_OF_PROCESSORS|PROCESSOR_ARCHITECTURE|OS|DISPLAY|XAUTHORITY|DBUS_SESSION_BUS_ADDRESS|USER|USERNAME|LANG|SHELL)$/i.test(k)))
@@ -121,7 +121,7 @@ async function launch(name) {
   const settle = async () => { let was = '', quiet = 0; await until(async () => { const s = await state(), k = `${gate.answered}/${s.max}`; quiet = k === was && gate.answered >= Math.min(6, ids.length - 1) ? quiet + 1 : 0; was = k; await wait(250); return quiet > 4 }, 12000); return state() }
   const shot = async (n) => { const r = await Promise.race([cdp.send('Page.captureScreenshot', { format: 'png' }).catch(() => null), wait(8000)]); if (r) fs.writeFileSync(path.join(root, 'shots', `${n}.png`), Buffer.from(r.data, 'base64')) }
   const frame = () => Promise.race([cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 1 }).catch(() => null), wait(1500)])
-  const close = async () => { gate.open = true; await browser.newBrowserCDPSession().then((c) => c.send('Browser.close')).catch(() => {}); if (!(await until(() => app.exitCode !== null || app.signalCode !== null, 8000))) app.kill('SIGKILL'); await browser.close().catch(() => {}); await wait(300) }
+  const close = async () => { gate.open = true; await Promise.race([browser.newBrowserCDPSession().then((c) => c.send('Browser.close')).catch(() => {}), wait(5000)]); if (!(await until(() => app.exitCode !== null || app.signalCode !== null, 6000))) app.kill('SIGKILL'); await Promise.race([browser.close().catch(() => {}), wait(3000)]); await wait(300) }
   return { p, s, cdp, frame, state, active, at, open, settle, shot, close, clear }
 }
 
@@ -146,6 +146,11 @@ const cases = {
   async 'wheel'(a) {
     await a.open(); const s = await a.state(); await a.p.mouse.move(s.list.x + 80, s.list.y + 120); await a.p.mouse.wheel(0, -90); await until(async () => { await a.frame(); return (await a.state()).top < s.top }, 6000); await wait(300); const b = await a.state(); gate.open = true; const z = await a.settle()
     check('wheel, then numbers arrive: the list does not jump back', b.top < s.top && z.current < 100, { start: s.top, afterWheel: b.top, end: z.top, current: z.current })
+  },
+  async 'arrows-wheel'(a) {
+    await a.open(); const head = await a.p.locator('[role=menu]').last().boundingBox(); await a.p.mouse.click(head.x + 200, head.y + 12); await wait(150); for (const k of ['ArrowUp', 'ArrowUp']) { await a.p.keyboard.press(k); await wait(90) }
+    const s = await a.state(); await a.p.mouse.move(s.list.x + 80, s.list.y + 120); await a.p.mouse.wheel(0, -160); await until(async () => { await a.frame(); return (await a.state()).top < s.top }, 6000); await wait(400); const b = await a.state(); gate.open = true; const z = await a.settle()
+    check('arrow keys, then wheel, then numbers arrive: the list stays where the wheel left it', b.top < s.top && z.focus !== 'zoe.marsh@' && z.top < z.max - 40, { start: s.top, afterWheel: b.top, end: z.top, max: z.max, focus: z.focus })
   },
   async 'scrollbar'(a) {
     await a.open(); const s = await a.state(), x = s.list.x + s.list.w - 4, y = s.list.y + (s.list.h * (s.top + s.list.h / 2)) / (s.max + s.list.h)

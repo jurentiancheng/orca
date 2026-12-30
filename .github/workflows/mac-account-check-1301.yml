@@ -25,12 +25,15 @@ jobs:
           codesign --verify --deep --strict pkg/Orca.app
           plutil -extract CFBundleShortVersionString raw pkg/Orca.app/Contents/Info.plist | tee evidence/version
           test "$(cat evidence/version)" = "$v"
-          find "$PWD/pkg/Orca.app" -name '*terminal-host*' -ls
-          TERM_HOST="$(find "$PWD/pkg/Orca.app" -name 'orca-terminal-host' -type f | sed -n '1p')"
-          test -n "$TERM_HOST" && test -x "$TERM_HOST"
-          shasum -a 256 app.zip "$TERM_HOST" | tee evidence/checksums.txt
-          echo "TERM_HOST_BIN=$TERM_HOST" >> "$GITHUB_ENV"
-          echo "TERM_HOST_SHA=$(shasum -a 256 "$TERM_HOST" | awk '{print $1}')" >> "$GITHUB_ENV"
+          TERM_HOST_HELPER="$PWD/pkg/Orca.app/Contents/Helpers/Orca Agents.app/Contents/MacOS/orca-terminal-host"
+          TERM_HOST_RES="$PWD/pkg/Orca.app/Contents/Resources/bin/orca-terminal-host"
+          test -x "$TERM_HOST_HELPER"
+          test -x "$TERM_HOST_RES"
+          shasum -a 256 app.zip "$TERM_HOST_HELPER" "$TERM_HOST_RES" | tee evidence/checksums.txt
+          SHA_H="$(shasum -a 256 "$TERM_HOST_HELPER" | awk '{print $1}')"
+          SHA_R="$(shasum -a 256 "$TERM_HOST_RES" | awk '{print $1}')"
+          echo "TERM_HOST_BIN=$TERM_HOST_HELPER" >> "$GITHUB_ENV"
+          echo "TERM_HOST_SHA=$SHA_H,$SHA_R" >> "$GITHUB_ENV"
           npm install --no-fund --no-audit --ignore-scripts playwright-core@1.66.1
           echo "NODE_BIN=$(command -v node)" >> "$GITHUB_ENV"
       - name: Prepare wrapper.c
@@ -1550,11 +1553,12 @@ jobs:
                     sha = sha256File(execPath)
                   }
                 }
+                const expectedSet = new Set(TERM_HOST_SHA.split(',').map((s) => s.trim()).filter(Boolean))
                 return {
                   pid: p.pid,
                   execPath,
                   sha256: sha,
-                  matchesPackaged: Boolean(sha && TERM_HOST_SHA && sha === TERM_HOST_SHA)
+                  matchesPackaged: Boolean(sha && expectedSet.has(sha))
                 }
               })
               return { expectedBin: TERM_HOST_BIN, expectedSha256: TERM_HOST_SHA, live: details }
@@ -1705,12 +1709,12 @@ jobs:
                   const closeBtn = dlg.locator('button:has-text("Close"), button[aria-label*="Close" i], button:has-text("Not now")').last()
                   if (await closeBtn.isVisible().catch(() => false)) {
                     await closeBtn.click({ force: true, timeout: 1000 }).catch(() => {})
-                    await sleep(200)
           END_OF_FILE
       - name: Prepare drive.mjs
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+                    await sleep(200)
                   } else {
                     await this.page.keyboard.press('Escape').catch(() => {})
                     await sleep(200)
@@ -2009,13 +2013,12 @@ jobs:
               const restartBtn = session.page.locator('[data-sonner-toast] button:has-text("Restart now"), [role="dialog"] button:has-text("Restart")').first()
               await restartBtn.waitFor({ state: 'visible', timeout: 15_000 })
               log('[K1a] Restart button visible; now mutating panes 0..3 before clicking Restart')
-
-              // Now mutate panes 0..3 in parallel BEFORE clicking Restart (fast so the toast stays open)!
           END_OF_FILE
       - name: Prepare drive.mjs
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+              // Now mutate panes 0..3 in parallel BEFORE clicking Restart (fast so the toast stays open)!
               await Promise.all([
                 (async () => {
                   // p0: Ctrl+C to quit agy, then type partial command (no Enter!)
@@ -2315,12 +2318,12 @@ jobs:
                 row.sameConv = Boolean(refConv && contConv && refConv === contConv)
                 row.selectedB = agyList.selectedAccountId === ids.B
                 row.keychainTag = kc?.tag || null
-                row.pass = Boolean(
           END_OF_FILE
       - name: Prepare drive.mjs
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+                row.pass = Boolean(
                   row.refusalsA === 1 &&
                     row.promptsB === 1 &&
                     row.sameConv &&
@@ -2625,6 +2628,7 @@ jobs:
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+
                 if (mode === 'at-once-0ms') {
                   switchATime = Date.now() - t0
                   pA = session.rpc('accounts.antigravitySelect', { accountId: ids.A })
@@ -2924,12 +2928,12 @@ jobs:
               await sleep(2500)
 
               const hostAfter = session.verifyPackagedTerminalHost()
-              const agyListAfter = await session.rpc('accounts.antigravityList', {})
           END_OF_FILE
       - name: Prepare drive.mjs
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+              const agyListAfter = await session.rpc('accounts.antigravityList', {})
               const allAccountsAfter = await session.rpc('accounts.list', {})
               const acctCAfter = (agyListAfter.accounts || []).find((a) => a.id === ids.C)
               const kcAfter = readAgyKeychain()

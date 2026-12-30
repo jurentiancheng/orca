@@ -197,6 +197,19 @@ jobs:
                   if (blobPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(blobPtr);
                 }
               }
+              if (cmd == "holdlock" && args.Length >= 2) {
+                string p = args[1];
+                string dir = Path.GetDirectoryName(p);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                using (var fs = new FileStream(p, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete)) {
+                  fs.Lock(0, 1);
+                  Console.WriteLine("LOCKED");
+                  Console.Out.Flush();
+                  Console.In.ReadLine();
+                  try { fs.Unlock(0, 1); } catch {}
+                }
+                return 0;
+              }
               if (cmd == "delete" && args.Length >= 2) {
                 if (!CredDelete(args[1], CRED_TYPE_GENERIC, 0)) {
                   int err = Marshal.GetLastWin32Error();
@@ -957,13 +970,15 @@ jobs:
         run: |
           cat >> codex.mjs <<'END_FIXTURE'
           #!/usr/bin/env node
-          import { spawnSync } from 'node:child_process'
+          import { spawn, spawnSync } from 'node:child_process'
           import { randomUUID } from 'node:crypto'
           import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
           import { dirname, join } from 'node:path'
 
           const args = process.argv.slice(2)
           const parentPid = Number(process.env.CHECK_AGENT_PID || process.pid)
+          const binDir = dirname(process.env.CHECK_AGENT_EXE || process.argv[1])
+          const credTool = join(binDir, 'cred-tool.exe')
 
           if (args.includes('--version') || args.includes('-v') || args.includes('-V')) {
             process.stdout.write('codex-cli 0.177.3\n')
@@ -1088,13 +1103,25 @@ jobs:
 
           logEvent('codex/start', { args, cwd: process.cwd(), rolloutPath, terminalHandle: process.env.ORCA_TERMINAL_HANDLE || null })
           appendRollout('session_meta', `started on ${account}`)
+          // Hold Codex's Windows thread-writer-locks\<sessionId>.lock while live so account restart safety checks see 'held' -> 'idle'
+          const lockPath = join(codexHome, 'thread-writer-locks', `${sessionId}.lock`)
+          mkdirSync(dirname(lockPath), { recursive: true })
+          const lockProc = spawn(credTool, ['holdlock', lockPath], { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+          function releaseLock() {
+            try { lockProc.stdin.end('\n') } catch {}
+            try { lockProc.kill() } catch {}
+          }
           runCodexHook('SessionStart')
           runCodexHook('Stop')
           process.stdout.write(`CODEX_READY account=${account} conv=${sessionId} resumed=${Boolean(resumeId)}\n`)
 
-          process.on('exit', (code) => logEvent('codex/exit', { code }))
+          process.on('exit', (code) => {
+            releaseLock()
+            logEvent('codex/exit', { code })
+          })
           for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
             process.on(sig, () => {
+              releaseLock()
               logEvent('codex/signal', { signal: sig })
               process.exit(0)
             })
@@ -1111,6 +1138,7 @@ jobs:
               const text = raw.replace(/\x1b\[200~|\x1b\[201~/g, '').trim()
               if (!text) continue
               if (text === 'QA_EXIT') {
+                releaseLock()
                 logEvent('codex/exit_cmd')
                 process.exit(0)
               }
@@ -2498,10 +2526,6 @@ jobs:
 
               // --- K1b: Automatic switch after a limit elsewhere ---
               // Switch back to A (keep running), launch a live agy terminal on A that will hit TRIGGER_LIMIT_A
-              await env.rpc('settings.update', {
-                automaticAccountSwitching: true,
-                antigravityAccountSwitchRunningSessions: 'restart'
-              })
               await env.rpc('accounts.antigravitySelect', {
                 target: { runtime: 'host' },
                 accountId: ids.a,
@@ -2782,13 +2806,13 @@ jobs:
               const cShellPtyAfter = ptysAfterCodex.find((p) => p.paneKey === cShell.paneKey)
               let codexBravoReply = false
               if (cLivePtyAfter) {
+                await env.writePty(cLivePtyAfter.id, 'K3_CODEX_BRAVO', true)
+                codexBravoReply = (await env.waitScreen(cLivePtyAfter.id, /CODEX_REPLY account=acct_fake_b.*K3_CODEX_BRAVO/, 15_000)).matched
           END_FIXTURE
       - name: Prepare desktop fixture
         shell: bash
         run: |
           cat >> drive.mjs <<'END_FIXTURE'
-                await env.writePty(cLivePtyAfter.id, 'K3_CODEX_BRAVO', true)
-                codexBravoReply = (await env.waitScreen(cLivePtyAfter.id, /CODEX_REPLY account=acct_fake_b.*K3_CODEX_BRAVO/, 15_000)).matched
               }
               const cShellScreen = await env.getScreenText(cShell.ptyId)
 
@@ -3118,15 +3142,15 @@ jobs:
             try {
               env.prepare(['--auto-switch-off', '--agy-policy', 'keep', '--claude-policy', 'keep', '--surface', 'terminal'])
               const fixedEnd = Date.now() + 4 * 3600 * 1000
+              env.writeScenario({
+                caseName: 'k5k7',
+                accounts: {
+                  a: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
           END_FIXTURE
       - name: Prepare desktop fixture
         shell: bash
         run: |
           cat >> drive.mjs <<'END_FIXTURE'
-              env.writeScenario({
-                caseName: 'k5k7',
-                accounts: {
-                  a: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
                   b: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
                   c: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
                   d: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd }

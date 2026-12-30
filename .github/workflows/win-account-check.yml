@@ -1169,6 +1169,7 @@ jobs:
           }
 
           const { account, org } = readClaudeAccount()
+          const shortAccount = account.includes('@') ? account.split('@')[0] : account
 
           function argValue(flag) {
             const eq = args.find((a) => a.startsWith(`${flag}=`))
@@ -1250,7 +1251,7 @@ jobs:
           appendTranscript('system', `started on ${account}`)
           runClaudeHook('SessionStart')
           runClaudeHook('Stop')
-          process.stdout.write(`CLAUDE_READY account=${account} conv=${sessionId} resumed=${Boolean(resumeId)}\n`)
+          process.stdout.write(`CLAUDE_READY account=${shortAccount} conv=${sessionId} resumed=${Boolean(resumeId)}\n`)
 
           process.on('exit', (code) => logEvent('claude/exit', { code }))
           for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
@@ -1277,13 +1278,13 @@ jobs:
               if (text === 'HOLD_BUSY') {
                 logEvent('claude/hold_busy')
                 runClaudeHook('UserPromptSubmit', { prompt: text })
-                process.stdout.write(`CLAUDE_BUSY account=${account} conv=${sessionId}\n`)
+                process.stdout.write(`CLAUDE_BUSY account=${shortAccount} conv=${sessionId}\n`)
                 return
               }
               logEvent('claude/prompt', { text: text.slice(0, 200) })
               appendTranscript('user', text)
               runClaudeHook('UserPromptSubmit', { prompt: text })
-              process.stdout.write(`CLAUDE_REPLY account=${account} conv=${sessionId} text=${text}\n`)
+              process.stdout.write(`CLAUDE_REPLY account=${shortAccount} conv=${sessionId} text=${text}\n`)
               appendTranscript('assistant', `reply:${account}:${text}`)
               runClaudeHook('Stop')
             }
@@ -2131,6 +2132,12 @@ jobs:
               await this.installToastRecorder()
             }
 
+            async resetToastLog() {
+              await this.page.evaluate(() => {
+                window.__chkToasts = []
+              }).catch(() => {})
+            }
+
             async getToasts() {
               return await this.page.evaluate(() => (window.__chkToasts || []).map((t) => t.text)).catch(() => [])
             }
@@ -2406,43 +2413,44 @@ jobs:
               await restartBtn.waitFor({ state: 'visible', timeout: 15_000 })
               const dialogText = await env.page.locator('[role="dialog"]:visible, [data-sonner-toast]:visible').last().innerText().catch(() => '')
 
-              // Before clicking Restart: quit agy in tShell -> type unsent command; quit agy in tEditor -> launch editor.exe with unsaved text
-              await env.writePty(tShell.ptyId, 'QA_EXIT', true)
-              await env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/exit_cmd' && e.paneKey === tShell.paneKey, 15_000)
-              await sleep(1500)
+              // Before clicking Restart: quit agy in tShell and tEditor in parallel, then type unsaved shell text and open editor.exe
+              await Promise.all([
+                env.writePty(tShell.ptyId, 'QA_EXIT', true),
+                env.writePty(tEditor.ptyId, 'QA_EXIT', true)
+              ])
+              await Promise.all([
+                env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/exit_cmd' && e.paneKey === tShell.paneKey, 15_000),
+                env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/exit_cmd' && e.paneKey === tEditor.paneKey, 15_000)
+              ])
+              await sleep(1300)
               await env.writePty(tShell.ptyId, 'echo UNSAVED_SHELL_TEXT', false)
-              await sleep(400)
-
-              await env.writePty(tEditor.ptyId, 'QA_EXIT', true)
-              await env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/exit_cmd' && e.paneKey === tEditor.paneKey, 15_000)
-              await sleep(1500)
               await env.writePty(tEditor.ptyId, 'editor.exe k1_draft', true)
               const edReady = await env.waitScreen(tEditor.ptyId, /EDITOR_READY k1_draft/, 15_000)
               if (!edReady.matched) throw new Error(`editor.exe did not become ready: ${edReady.text.slice(-200)}`)
               const editorPid = Number(fs.readFileSync(path.join(env.editorDir, 'k1_draft.pid'), 'utf8').trim())
               await env.writePty(tEditor.ptyId, 'UNSAVED_DRAFT_42', false)
-              await sleep(600)
+              await sleep(400)
               const keysBefore = fs.readFileSync(path.join(env.editorDir, 'k1_draft.keys'), 'utf8')
 
-              await env.clearToasts()
+              await env.resetToastLog()
               const liveIdxBefore = readJsonl(env.agyLogPath).length
-              await restartBtn.click({ force: true })
+              await restartBtn.click({ force: true, timeout: 15_000 })
               await sleep(2500)
 
               // Wait for tLive to restart on B in same conversation
               const liveB = await env.waitLogEvent(
                 env.agyLogPath,
                 (e) => e.event === 'tui/start' && e.paneKey === tLive.paneKey && e.account === 'b',
-                25_000,
-                liveIdxBefore
-              )
-              await sleep(1500)
-              const ptysAfterManual = await env.getPtys()
           END_FIXTURE
       - name: Prepare desktop fixture
         shell: bash
         run: |
           cat >> drive.mjs <<'END_FIXTURE'
+                25_000,
+                liveIdxBefore
+              )
+              await sleep(1500)
+              const ptysAfterManual = await env.getPtys()
               const shellPtyAfter = ptysAfterManual.find((p) => p.paneKey === tShell.paneKey)
               const editorPtyAfter = ptysAfterManual.find((p) => p.paneKey === tEditor.paneKey)
               const livePtyAfter = ptysAfterManual.find((p) => p.paneKey === tLive.paneKey)
@@ -2757,8 +2765,9 @@ jobs:
               // Switch Codex by hand to fake-acct-b
               const codexIdxBefore = readJsonl(env.codexLogPath).length
               await env.page.evaluate(() => window.api.codexAccounts.select({ accountId: 'fake-acct-b', runtime: 'host' }))
-              const codexRestartBtn = env.page.locator('button:visible').filter({ hasText: /^Restart/i }).first()
-              await codexRestartBtn.waitFor({ state: 'visible', timeout: 15_000 })
+              const codexDlg = env.page.locator('[role="dialog"]:has-text("Codex account switched"):visible').first()
+              await codexDlg.waitFor({ state: 'visible', timeout: 15_000 })
+              const codexRestartBtn = codexDlg.locator('button:visible').filter({ hasText: /^Restart$/i }).first()
               await codexRestartBtn.click({ force: true })
 
               const evCLiveB = await env.waitLogEvent(
@@ -2773,14 +2782,14 @@ jobs:
               const cShellPtyAfter = ptysAfterCodex.find((p) => p.paneKey === cShell.paneKey)
               let codexBravoReply = false
               if (cLivePtyAfter) {
-                await env.writePty(cLivePtyAfter.id, 'K3_CODEX_BRAVO', true)
-                codexBravoReply = (await env.waitScreen(cLivePtyAfter.id, /CODEX_REPLY account=acct_fake_b.*K3_CODEX_BRAVO/, 15_000)).matched
-              }
           END_FIXTURE
       - name: Prepare desktop fixture
         shell: bash
         run: |
           cat >> drive.mjs <<'END_FIXTURE'
+                await env.writePty(cLivePtyAfter.id, 'K3_CODEX_BRAVO', true)
+                codexBravoReply = (await env.waitScreen(cLivePtyAfter.id, /CODEX_REPLY account=acct_fake_b.*K3_CODEX_BRAVO/, 15_000)).matched
+              }
               const cShellScreen = await env.getScreenText(cShell.ptyId)
 
               const codexPass =
@@ -2805,36 +2814,37 @@ jobs:
               const evClLiveA = await env.waitLogEvent(env.claudeLogPath, (e) => e.event === 'claude/start' && e.paneKey === clLive.paneKey && e.account === 'claude-a@example.invalid', 25_000)
               if (!evClLiveA.hit) throw new Error('clLive did not start claude on claude-a@example.invalid')
               await env.writePty(clLive.ptyId, 'K3_CLAUDE_ALPHA', true)
-              await env.waitScreen(clLive.ptyId, /CLAUDE_REPLY account=claude-a@example\.invalid.*K3_CLAUDE_ALPHA/, 15_000)
+              await env.waitScreen(clLive.ptyId, /CLAUDE_REPLY account=claude-a.*K3_CLAUDE_ALPHA/, 15_000)
 
               const clShell = await env.launchTerminalAgent('claude')
               const evClShellA = await env.waitLogEvent(env.claudeLogPath, (e) => e.event === 'claude/start' && e.paneKey === clShell.paneKey && e.account === 'claude-a@example.invalid', 25_000)
               if (!evClShellA.hit) throw new Error('clShell did not start claude on claude-a@example.invalid')
               await env.writePty(clShell.ptyId, 'K3_CLAUDE_SHELL_SEED', true)
-              await env.waitScreen(clShell.ptyId, /CLAUDE_REPLY account=claude-a@example\.invalid.*K3_CLAUDE_SHELL_SEED/, 15_000)
+              await env.waitScreen(clShell.ptyId, /CLAUDE_REPLY account=claude-a.*K3_CLAUDE_SHELL_SEED/, 15_000)
 
               // Mark both Claude sessions busy so smart switch opens the Ask dialog/toast before restarting
               for (const t of [clLive, clShell]) {
                 await env.writePty(t.ptyId, 'HOLD_BUSY', true)
-                await env.waitScreen(t.ptyId, /CLAUDE_BUSY account=claude-a@example\.invalid/, 12_000)
+                await env.waitScreen(t.ptyId, /CLAUDE_BUSY account=claude-a/, 12_000)
               }
               await sleep(600)
 
-              // Switch Claude by hand via Usage menu -> Claude -> Claude Account B
+              // Switch Claude by hand via Usage menu -> Claude -> claude-b@example.invalid
               await env.clearToasts()
-              await env.clickAccountInUsageMenu('Claude', 'Claude Account B')
+              await env.clickAccountInUsageMenu('Claude', 'claude-b@example.invalid')
               const claudeRestartBtn = env.page.locator('[role="dialog"] button:visible, [data-sonner-toast] button:visible').filter({ hasText: /^Restart/i }).first()
               await claudeRestartBtn.waitFor({ state: 'visible', timeout: 15_000 })
 
               // Quit Claude in clShell so a shell is in front before clicking Restart
               await env.writePty(clShell.ptyId, 'QA_EXIT', true)
               await env.waitLogEvent(env.claudeLogPath, (e) => e.event === 'claude/exit_cmd' && e.paneKey === clShell.paneKey, 15_000)
-              await sleep(1500)
+              await sleep(1300)
               await env.writePty(clShell.ptyId, 'echo CLAUDE_SHELL_SAFE', false)
-              await sleep(500)
+              await sleep(400)
 
+              await env.resetToastLog()
               const claudeIdxBefore = readJsonl(env.claudeLogPath).length
-              await claudeRestartBtn.click({ force: true })
+              await claudeRestartBtn.click({ force: true, timeout: 15_000 })
 
               const evClLiveB = await env.waitLogEvent(
                 env.claudeLogPath,
@@ -2849,7 +2859,7 @@ jobs:
               let claudeBravoReply = false
               if (clLivePtyAfter) {
                 await env.writePty(clLivePtyAfter.id, 'K3_CLAUDE_BRAVO', true)
-                claudeBravoReply = (await env.waitScreen(clLivePtyAfter.id, /CLAUDE_REPLY account=claude-b@example\.invalid.*K3_CLAUDE_BRAVO/, 15_000)).matched
+                claudeBravoReply = (await env.waitScreen(clLivePtyAfter.id, /CLAUDE_REPLY account=claude-b.*K3_CLAUDE_BRAVO/, 15_000)).matched
               }
               const clShellScreen = await env.getScreenText(clShell.ptyId)
               const claudeToasts = await env.getToasts()
@@ -3108,15 +3118,15 @@ jobs:
             try {
               env.prepare(['--auto-switch-off', '--agy-policy', 'keep', '--claude-policy', 'keep', '--surface', 'terminal'])
               const fixedEnd = Date.now() + 4 * 3600 * 1000
-              env.writeScenario({
-                caseName: 'k5k7',
-                accounts: {
-                  a: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
           END_FIXTURE
       - name: Prepare desktop fixture
         shell: bash
         run: |
           cat >> drive.mjs <<'END_FIXTURE'
+              env.writeScenario({
+                caseName: 'k5k7',
+                accounts: {
+                  a: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
                   b: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
                   c: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
                   d: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd }
@@ -3239,11 +3249,11 @@ jobs:
               const evClaude1 = await env.waitLogEvent(env.claudeLogPath, (e) => e.event === 'claude/start' && e.paneKey === tClaude.paneKey && e.account === 'claude-b@example.invalid', 25_000)
               if (!evClaude1.hit) throw new Error('K7 claude did not start on claude-b@example.invalid')
               await env.writePty(tClaude.ptyId, 'K7_CLAUDE_BEFORE', true)
-              await env.waitScreen(tClaude.ptyId, /CLAUDE_REPLY account=claude-b@example\.invalid.*K7_CLAUDE_BEFORE/, 15_000)
+              await env.waitScreen(tClaude.ptyId, /CLAUDE_REPLY account=claude-b.*K7_CLAUDE_BEFORE/, 15_000)
 
               k5.terminalHost = env.proveTerminalHost()
 
-              // Screenshot the Antigravity accounts menu (names only, clean for scan)
+              // Screenshot the Antigravity accounts menu clipped cleanly (names only, no emails)
               try {
                 const usageBtn = env.page.locator('button[aria-label="Usage"]:visible').first()
                 await usageBtn.click({ force: true, timeout: 5_000 })
@@ -3251,7 +3261,16 @@ jobs:
                 const row = env.page.locator('[role="menu"]:visible').getByText('Antigravity', { exact: true }).first()
                 await row.hover({ timeout: 5_000 })
                 await sleep(800)
-                await env.snap('k5-k7-accounts.png')
+                const menus = await env.page.locator('[role="menu"]:visible').all()
+                let clip = null
+                for (const m of menus) {
+                  const txt = await m.innerText().catch(() => '')
+                  if (txt.includes('Account A') && txt.includes('Account B') && txt.includes('Account C v10')) {
+                    const box = await m.boundingBox()
+                    if (box) clip = { x: box.x, y: box.y, width: box.width, height: box.height, scale: 1 }
+                  }
+                }
+                await env.snap('k5-k7-accounts.png', clip)
                 await env.page.keyboard.press('Escape').catch(() => {})
                 await sleep(300)
               } catch (e) {
@@ -3318,7 +3337,7 @@ jobs:
               let claudeReply2 = false
               if (claudePty2) {
                 await env.writePty(claudePty2.id, 'K7_CLAUDE_AFTER', true)
-                claudeReply2 = (await env.waitScreen(claudePty2.id, /CLAUDE_REPLY account=claude-b@example\.invalid.*K7_CLAUDE_AFTER/, 15_000)).matched
+                claudeReply2 = (await env.waitScreen(claudePty2.id, /CLAUDE_REPLY account=claude-b.*K7_CLAUDE_AFTER/, 15_000)).matched
               }
 
               // Verify all 3 Antigravity logins still work after restart

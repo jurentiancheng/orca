@@ -25,8 +25,9 @@ jobs:
           codesign --verify --deep --strict pkg/Orca.app
           plutil -extract CFBundleShortVersionString raw pkg/Orca.app/Contents/Info.plist | tee evidence/version
           test "$(cat evidence/version)" = "$v"
-          TERM_HOST="$(find "$PWD/pkg/Orca.app" -name orca-terminal-host -type f | head -n 1)"
-          test -x "$TERM_HOST"
+          find "$PWD/pkg/Orca.app" -name '*terminal-host*' -ls
+          TERM_HOST="$(find "$PWD/pkg/Orca.app" -name 'orca-terminal-host' -type f | sed -n '1p')"
+          test -n "$TERM_HOST" && test -x "$TERM_HOST"
           shasum -a 256 app.zip "$TERM_HOST" | tee evidence/checksums.txt
           echo "TERM_HOST_BIN=$TERM_HOST" >> "$GITHUB_ENV"
           echo "TERM_HOST_SHA=$(shasum -a 256 "$TERM_HOST" | awk '{print $1}')" >> "$GITHUB_ENV"

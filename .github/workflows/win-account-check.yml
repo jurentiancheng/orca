@@ -1,0 +1,3436 @@
+name: Windows account check
+on:
+  push:
+    branches: [win-account-check]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: 'k1'
+          - group: 'k2'
+          - group: 'k3'
+          - group: 'k4'
+          - group: 'k5_k7'
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path evidence | Out-Null
+          function Get-Sha512Base64([string]$p) {
+            $alg = [System.Security.Cryptography.SHA512]::Create()
+            $fs = [System.IO.File]::OpenRead($p)
+            try { return [Convert]::ToBase64String($alg.ComputeHash($fs)) }
+            finally { $fs.Dispose(); $alg.Dispose() }
+          }
+          function Unpack-And-Verify([string]$urlBase, [string]$expectedSha256, [string]$outDir, [string]$label) {
+            $exe = "$label-setup.exe"
+            $yml = "$label-latest.yml"
+            & curl.exe -fsSL --retry 3 "$urlBase/latest.yml" -o $yml
+            if ($LASTEXITCODE -ne 0) { throw "download $label latest.yml failed" }
+            & curl.exe -fsSL --retry 3 "$urlBase/orca-windows-setup.exe" -o $exe
+            if ($LASTEXITCODE -ne 0) { throw "download $label setup failed" }
+            $actual256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual256 -ne $expectedSha256.ToLowerInvariant()) {
+              throw "$label SHA256 mismatch: expected $expectedSha256 got $actual256"
+            }
+            $ymlText = Get-Content -LiteralPath $yml -Raw
+            $m512 = [regex]::Match($ymlText, '(?m)^sha512:\s*(\S+)')
+            if (!$m512.Success) { throw "$label sha512 missing in latest.yml" }
+            $actual512 = Get-Sha512Base64 (Resolve-Path $exe).Path
+            if ($actual512 -ne $m512.Groups[1].Value.Trim()) {
+              throw "$label SHA512 mismatch"
+            }
+            $z = 'C:\Program Files\7-Zip\7z.exe'
+            New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+            & $z x -y "-o$outDir" $exe | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "7z outer extract $label failed" }
+            $nested = Join-Path $outDir '$PLUGINSDIR\app-64.7z'
+            if (!(Test-Path (Join-Path $outDir 'Orca.exe')) -and (Test-Path $nested)) {
+              & $z x -y "-o$outDir" $nested | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "7z inner extract $label failed" }
+            }
+            $orca = (Resolve-Path (Join-Path $outDir 'Orca.exe')).Path
+            $hostBin = (Get-ChildItem -Path $outDir -Recurse -Filter 'orca-terminal-host.exe' | Select-Object -First 1).FullName
+            if (!$hostBin) { throw "$label orca-terminal-host.exe missing" }
+            $host256 = (Get-FileHash -LiteralPath $hostBin -Algorithm SHA256).Hash.ToLowerInvariant()
+            $vi = (Get-Item -LiteralPath $orca).VersionInfo
+            $sig = Get-AuthenticodeSignature -LiteralPath $orca
+            $setupSig = Get-AuthenticodeSignature -LiteralPath $exe
+            $asar = Join-Path $outDir 'resources\app.asar'
+            $asarVer = (& node -e "const fs=require('fs'),fd=fs.openSync(process.argv[1],'r'),h=Buffer.alloc(16);fs.readSync(fd,h,0,16,0);const hdrLen=h.readUInt32LE(12),hb=Buffer.alloc(hdrLen);fs.readSync(fd,hb,0,hdrLen,16);const j=JSON.parse(hb.toString('utf8')),e=j.files['package.json'],base=8+h.readUInt32LE(4),b=Buffer.alloc(e.size);fs.readSync(fd,b,0,e.size,base+Number(e.offset));fs.closeSync(fd);console.log(JSON.parse(b.toString('utf8')).version)" $asar).Trim()
+            $rec = "$label sha256=$actual256 sha512=$actual512 asarVer=$asarVer fileVer=$($vi.FileVersion) prodVer=$($vi.ProductVersion) setupSig=$($setupSig.Status) appSig=$($sig.Status) hostSha256=$host256"
+            Add-Content -Path evidence\checksum.txt -Value $rec
+            return @{ orca = $orca; host = $hostBin; prodVer = $vi.ProductVersion; fileVer = $vi.FileVersion; asarVer = $asarVer }
+          }
+
+          $v = '1.4.328-hourly.202612301301'
+          $cur = Unpack-And-Verify "https://github.com/stablyai/orca-hourly/releases/download/v$v" '10255a5991c5d710a95a846d048744bc9149276a0f0909f3958e1c271c029c17' 'pkg' 'current'
+          if ($cur.asarVer -ne $v) { throw "current version mismatch: got $($cur.asarVer) expected $v" }
+          Set-Content -Path evidence\version.txt -Value "expected=$v asarVer=$($cur.asarVer) prodVer=$($cur.prodVer) fileVer=$($cur.fileVer)"
+          Add-Content -Path $env:GITHUB_ENV -Value "ORCA_BIN=$($cur.orca)"
+          Add-Content -Path $env:GITHUB_ENV -Value "TERM_HOST_BIN=$($cur.host)"
+
+          & npm install --no-fund --no-audit --ignore-scripts playwright-core@1.66.1
+          if ($LASTEXITCODE -ne 0) { throw 'npm install failed' }
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> cred-tool.cs <<'END_FIXTURE'
+          using System;
+          using System.IO;
+          using System.Runtime.InteropServices;
+          using System.Text;
+
+          class CredTool {
+            private const uint CRED_TYPE_GENERIC = 1;
+            private const uint CRED_PERSIST_LOCAL_MACHINE = 2;
+            private const int ERROR_NOT_FOUND = 1168;
+
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+            private struct CREDENTIAL {
+              public uint Flags;
+              public uint Type;
+              public IntPtr TargetName;
+              public IntPtr Comment;
+              public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+              public uint CredentialBlobSize;
+              public IntPtr CredentialBlob;
+              public uint Persist;
+              public uint AttributeCount;
+              public IntPtr Attributes;
+              public IntPtr TargetAlias;
+              public IntPtr UserName;
+            }
+
+            [DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
+            private static extern bool CredRead(string target, uint type, uint reservedFlag, out IntPtr credentialPtr);
+
+            [DllImport("advapi32.dll", EntryPoint = "CredWriteW", CharSet = CharSet.Unicode, SetLastError = true)]
+            private static extern bool CredWrite(ref CREDENTIAL userCredential, uint flags);
+
+            [DllImport("advapi32.dll", EntryPoint = "CredDeleteW", CharSet = CharSet.Unicode, SetLastError = true)]
+            private static extern bool CredDelete(string target, uint type, uint flags);
+
+            [DllImport("advapi32.dll", EntryPoint = "CredFree")]
+            private static extern void CredFree(IntPtr cred);
+
+            private static bool Exists(string target) {
+              IntPtr ptr;
+              if (CredRead(target, CRED_TYPE_GENERIC, 0, out ptr)) {
+                CredFree(ptr);
+                return true;
+              }
+              return false;
+            }
+
+            static int Main(string[] args) {
+              if (args.Length < 1) {
+                Console.Error.WriteLine("usage: cred-tool <read|write|delete|check> ...");
+                return 2;
+              }
+              string cmd = args[0];
+              if (cmd == "check") {
+                string a = Exists("gemini:antigravity") ? "PRESENT" : "ABSENT";
+                string u = Exists("gemini:antigravity-unified") ? "PRESENT" : "ABSENT";
+                Console.WriteLine("antigravity=" + a + " antigravity-unified=" + u);
+                return 0;
+              }
+              if (cmd == "read" && args.Length >= 2) {
+                IntPtr ptr;
+                if (!CredRead(args[1], CRED_TYPE_GENERIC, 0, out ptr)) {
+                  int err = Marshal.GetLastWin32Error();
+                  if (err == ERROR_NOT_FOUND) {
+                    Console.Error.WriteLine("ABSENT");
+                    return 2;
+                  }
+                  Console.Error.WriteLine("CredReadW failed: " + err);
+                  return 1;
+                }
+                try {
+                  CREDENTIAL cred = (CREDENTIAL)Marshal.PtrToStructure(ptr, typeof(CREDENTIAL));
+                  byte[] bytes = new byte[cred.CredentialBlobSize];
+                  if (cred.CredentialBlobSize > 0 && cred.CredentialBlob != IntPtr.Zero) {
+                    Marshal.Copy(cred.CredentialBlob, bytes, 0, (int)cred.CredentialBlobSize);
+                  }
+                  using (Stream stdout = Console.OpenStandardOutput()) {
+                    stdout.Write(bytes, 0, bytes.Length);
+                  }
+                  return 0;
+                } finally {
+                  CredFree(ptr);
+                }
+              }
+              if (cmd == "write" && args.Length >= 4) {
+                string target = args[1];
+                string user = args[2];
+                byte[] bytes = File.ReadAllBytes(args[3]);
+                IntPtr targetPtr = Marshal.StringToCoTaskMemUni(target);
+                IntPtr userPtr = Marshal.StringToCoTaskMemUni(user);
+                IntPtr blobPtr = bytes.Length > 0 ? Marshal.AllocCoTaskMem(bytes.Length) : IntPtr.Zero;
+                try {
+                  if (bytes.Length > 0) Marshal.Copy(bytes, 0, blobPtr, bytes.Length);
+                  CREDENTIAL cred = new CREDENTIAL();
+                  cred.Type = CRED_TYPE_GENERIC;
+                  cred.TargetName = targetPtr;
+                  cred.UserName = userPtr;
+                  cred.CredentialBlobSize = (uint)bytes.Length;
+                  cred.CredentialBlob = blobPtr;
+                  cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
+                  if (!CredWrite(ref cred, 0)) {
+                    Console.Error.WriteLine("CredWriteW failed: " + Marshal.GetLastWin32Error());
+                    return 1;
+                  }
+                  return 0;
+                } finally {
+                  Marshal.FreeCoTaskMem(targetPtr);
+                  Marshal.FreeCoTaskMem(userPtr);
+                  if (blobPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(blobPtr);
+                }
+              }
+              if (cmd == "delete" && args.Length >= 2) {
+                if (!CredDelete(args[1], CRED_TYPE_GENERIC, 0)) {
+                  int err = Marshal.GetLastWin32Error();
+                  if (err == ERROR_NOT_FOUND) return 0;
+                  Console.Error.WriteLine("CredDeleteW failed: " + err);
+                  return 1;
+                }
+                return 0;
+              }
+              Console.Error.WriteLine("invalid arguments");
+              return 2;
+            }
+          }
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> shim.cs <<'END_FIXTURE'
+          using System;
+          using System.IO;
+          using System.Diagnostics;
+          using System.Linq;
+
+          class AgentShim {
+            static string QuoteArg(string a) {
+              if (a == null) return "\"\"";
+              string escaped = a.Replace("\\", "\\\\").Replace("\"", "\\\"");
+              return "\"" + escaped + "\"";
+            }
+
+            static int Main(string[] args) {
+              var me = Process.GetCurrentProcess();
+              var path = me.MainModule.FileName;
+              var dir = Path.GetDirectoryName(path);
+          #if AGENT_CODEX
+              string runner = "run-codex.exe";
+              string script = "codex.mjs";
+          #elif AGENT_CLAUDE
+              string runner = "run-claude.exe";
+              string script = "claude.mjs";
+          #else
+              string runner = "run-agy.exe";
+              string script = "agy.mjs";
+          #endif
+              try {
+                File.AppendAllText(
+                  Path.Combine(dir, "starts.log"),
+                  DateTime.UtcNow.ToString("o") + " " + Path.GetFileName(path) + " " + me.Id + " " + string.Join(" ", args) + Environment.NewLine
+                );
+              } catch {}
+              var argList = "\"" + Path.Combine(dir, script) + "\"" + (args.Length > 0 ? " " + string.Join(" ", args.Select(QuoteArg)) : "");
+              var start = new ProcessStartInfo(Path.Combine(dir, runner), argList);
+              start.UseShellExecute = false;
+              start.EnvironmentVariables["CHECK_AGENT_EXE"] = path;
+              start.EnvironmentVariables["CHECK_AGENT_PID"] = me.Id.ToString();
+              using (var p = Process.Start(start)) {
+                p.WaitForExit();
+                return p.ExitCode;
+              }
+            }
+          }
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> editor.cs <<'END_FIXTURE'
+          using System;
+          using System.IO;
+          using System.Diagnostics;
+
+          class StandinEditor {
+            static void Main(string[] args) {
+              string root = Environment.GetEnvironmentVariable("CHECK_EDITOR_DIR") ?? Environment.GetEnvironmentVariable("TEMP") ?? ".";
+              string label = args.Length > 0 ? args[0] : "draft";
+              string basePath = Path.Combine(root, label);
+              File.WriteAllText(basePath + ".pid", Process.GetCurrentProcess().Id.ToString());
+              Console.WriteLine("EDITOR_READY " + label + " pid=" + Process.GetCurrentProcess().Id);
+              while (true) {
+                var k = Console.ReadKey(true);
+                if (k.KeyChar == '\0') continue;
+                File.AppendAllText(basePath + ".keys", k.KeyChar.ToString());
+                Console.Write(k.KeyChar);
+              }
+            }
+          }
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> sink-proxy.mjs <<'END_FIXTURE'
+          #!/usr/bin/env node
+          import http from 'node:http'
+          import { appendFileSync } from 'node:fs'
+
+          const [portArg, logPath] = process.argv.slice(2)
+          if (!portArg || !logPath) {
+            console.error('Usage: node sink-proxy.mjs <port> <logPath>')
+            process.exit(2)
+          }
+          const port = Number(portArg)
+
+          function log(line) {
+            appendFileSync(logPath, `${new Date().toISOString()} ${line}\n`)
+          }
+
+          const server = http.createServer((req, res) => {
+            log(`HTTP ${req.method} ${(req.url || '').split('?')[0]}`)
+            res.writeHead(503, { 'content-type': 'text/plain', connection: 'close' })
+            res.end('Local sink proxy blocked external request\n')
+          })
+
+          server.on('connect', (req, socket) => {
+            const target = String(req.url || '')
+            log(`CONNECT ${target}`)
+            socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+          })
+
+          server.listen(port, '127.0.0.1', () => {
+            log(`LISTENING 127.0.0.1:${port}`)
+          })
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> agy.mjs <<'END_FIXTURE'
+          #!/usr/bin/env node
+          import { spawnSync } from 'node:child_process'
+          import { randomUUID } from 'node:crypto'
+          import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+          import { dirname, join, resolve } from 'node:path'
+          import { createInterface } from 'node:readline'
+
+          const args = process.argv.slice(2)
+          const parentPid = Number(process.env.CHECK_AGENT_PID || process.pid)
+          const binDir = dirname(process.env.CHECK_AGENT_EXE || process.argv[1])
+          const credTool = join(binDir, 'cred-tool.exe')
+
+          if (args.includes('--version') || args.includes('-v')) {
+            process.stdout.write('1.7.0\n')
+            process.exit(0)
+          }
+
+          function argValue(flag) {
+            const eq = args.find((a) => a.startsWith(`${flag}=`))
+            if (eq) return eq.slice(flag.length + 1)
+            const idx = args.indexOf(flag)
+            return idx !== -1 ? args[idx + 1] : undefined
+          }
+
+          const HOME = process.env.USERPROFILE || process.env.HOME || ''
+          const cliDir = join(HOME, '.gemini', 'antigravity-cli')
+          const geminiDir = argValue('--gemini-dir') || join(HOME, '.gemini')
+          const appDataArg = argValue('--app-data-dir')
+          const appDataDir = appDataArg
+            ? /^[A-Za-z]:[\\/]/.test(appDataArg) || appDataArg.startsWith('/')
+              ? appDataArg
+              : resolve(geminiDir, appDataArg)
+            : cliDir
+
+          const forceFile =
+            process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === '1' ||
+            process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === 'true'
+
+          const checkRoot = process.env.CHECK_ROOT || dirname(HOME)
+          const scenarioPath = process.env.CHECK_AGY_SCENARIO || join(checkRoot, 'agy-scenario.json')
+          const logPath = process.env.CHECK_AGY_LOG || join(checkRoot, 'agy-events.jsonl')
+          const revokedPath = process.env.CHECK_AGY_REVOKED || join(checkRoot, 'agy-revoked.json')
+
+          function readRevoked() {
+            try {
+              if (existsSync(revokedPath)) return JSON.parse(readFileSync(revokedPath, 'utf8'))
+            } catch {}
+            return { revokedTokens: [], latestBySub: {} }
+          }
+
+          function saveRevoked(data) {
+            mkdirSync(dirname(revokedPath), { recursive: true })
+            writeFileSync(revokedPath, JSON.stringify(data, null, 2))
+          }
+
+          function activeSlot() {
+            if (forceFile) {
+              return existsSync(join(appDataDir, 'antigravity-oauth-token-unified-session')) ? 'unified' : 'legacy'
+            }
+            return existsSync(join(HOME, '.gemini', 'antigravity-unified-session')) ? 'unified' : 'legacy'
+          }
+
+          function readRawCredential() {
+            const slot = activeSlot()
+            if (forceFile) {
+              const file = join(appDataDir, slot === 'unified' ? 'antigravity-oauth-token-unified' : 'antigravity-oauth-token')
+              if (!existsSync(file)) return { raw: null, source: `file:${slot}` }
+              return { raw: readFileSync(file, 'utf8'), source: `file:${slot}` }
+            }
+            const target = slot === 'unified' ? 'gemini:antigravity-unified' : 'gemini:antigravity'
+            const res = spawnSync(credTool, ['read', target], { encoding: 'utf8', timeout: 10000 })
+            if (res.status === 0 && res.stdout) return { raw: res.stdout, source: `credman:${slot}` }
+            const fallbackFile = join(appDataDir, slot === 'unified' ? 'antigravity-oauth-token-unified' : 'antigravity-oauth-token')
+            if (existsSync(fallbackFile)) return { raw: readFileSync(fallbackFile, 'utf8'), source: `file-fallback:${slot}` }
+            return { raw: null, source: `absent:${slot}` }
+          }
+
+          function writeRawCredential(jsonText) {
+            const slot = activeSlot()
+            if (forceFile) {
+              mkdirSync(appDataDir, { recursive: true })
+              const file = join(appDataDir, slot === 'unified' ? 'antigravity-oauth-token-unified' : 'antigravity-oauth-token')
+              writeFileSync(file, jsonText, 'utf8')
+              return `file:${slot}`
+            }
+            const target = slot === 'unified' ? 'gemini:antigravity-unified' : 'gemini:antigravity'
+            const user = slot === 'unified' ? 'antigravity-unified' : 'antigravity'
+            const tmp = join(checkRoot, `cred-write-${process.pid}-${Date.now()}.tmp`)
+            mkdirSync(dirname(tmp), { recursive: true })
+            writeFileSync(tmp, jsonText, 'utf8')
+            try {
+              const res = spawnSync(credTool, ['write', target, user, tmp], { encoding: 'utf8', timeout: 10000 })
+              if (res.status !== 0) throw new Error(`cred-tool write failed: ${res.stderr || res.stdout}`)
+            } finally {
+              try { unlinkSync(tmp) } catch {}
+            }
+            return `credman:${slot}`
+          }
+
+          function parseCredential(rawText) {
+            if (!rawText) return { sub: 'none', email: null, accessToken: null, refreshToken: null, expiry: null, parsed: null }
+            try {
+              const parsed = JSON.parse(rawText)
+              let sub = 'unknown'
+              let email = parsed.id_token_email || null
+              const idToken = parsed.id_token || parsed.token?.id_token
+              if (typeof idToken === 'string') {
+                const parts = idToken.split('.')
+                if (parts.length === 3) {
+                  const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
+                  if (typeof claims.sub === 'string' && claims.sub) sub = claims.sub
+                  if (typeof claims.email === 'string' && claims.email) email = claims.email
+                }
+              }
+              if (sub === 'unknown' && typeof email === 'string') sub = email.split('@')[0]
+              return {
+                sub,
+                email,
+                accessToken: parsed.token?.access_token || null,
+                refreshToken: parsed.token?.refresh_token || null,
+                expiry: parsed.token?.expiry || null,
+                parsed
+              }
+            } catch {
+              return { sub: 'error', email: null, accessToken: null, refreshToken: null, expiry: null, parsed: null }
+            }
+          }
+
+          function readScenario() {
+            try {
+              if (existsSync(scenarioPath)) return JSON.parse(readFileSync(scenarioPath, 'utf8'))
+            } catch {}
+            return { caseName: 'default', accounts: {} }
+          }
+
+          // Read the machine's login AT STARTUP.
+          const startupRead = readRawCredential()
+          const startupCred = parseCredential(startupRead.raw)
+          const startupAccount = startupCred.sub
+          const runId = `agy-${parentPid}-${randomUUID().slice(0, 8)}`
+          let seq = 0
+
+          function logEvent(event, extra = {}) {
+            try {
+              mkdirSync(dirname(logPath), { recursive: true })
+              const entry = {
+                ts: new Date().toISOString(),
+                ms: Date.now(),
+                id: `${runId}#${++seq}`,
+                pid: parentPid,
+                account: startupAccount,
+                accessToken: startupCred.accessToken,
+                source: startupRead.source,
+                forceFile,
+                event,
+                ...extra
+              }
+              appendFileSync(logPath, `${JSON.stringify(entry)}\n`)
+            } catch {}
+          }
+
+          function isTokenRevoked(cred) {
+            if (!cred.accessToken && !cred.refreshToken) return false
+            const rev = readRevoked()
+            const list = Array.isArray(rev.revokedTokens) ? rev.revokedTokens : []
+            return (
+              (cred.accessToken && list.includes(cred.accessToken)) ||
+              (cred.refreshToken && list.includes(cred.refreshToken))
+            )
+          }
+
+          function renewCredential(cred, tagSuffix) {
+            if (!cred.parsed) throw new Error('cannot renew missing credential')
+            const prevAccess = cred.accessToken
+            const prevRefresh = cred.refreshToken
+            const sub = cred.sub
+            const nextAccess = `synthetic-${sub}-${tagSuffix}`
+            const nextRefresh = `refresh-${sub}-${tagSuffix}`
+            const nextExpiry = '2035-01-01T00:00:00Z'
+            const updated = {
+              ...cred.parsed,
+              token: {
+                ...(cred.parsed.token || {}),
+                access_token: nextAccess,
+                refresh_token: nextRefresh,
+                expiry: nextExpiry
+              }
+            }
+            const writtenTo = writeRawCredential(JSON.stringify(updated))
+            const rev = readRevoked()
+            rev.revokedTokens = Array.isArray(rev.revokedTokens) ? rev.revokedTokens : []
+            if (prevAccess && !rev.revokedTokens.includes(prevAccess)) rev.revokedTokens.push(prevAccess)
+            if (prevRefresh && !rev.revokedTokens.includes(prevRefresh)) rev.revokedTokens.push(prevRefresh)
+            rev.latestBySub = rev.latestBySub || {}
+            rev.latestBySub[sub] = { accessToken: nextAccess, refreshToken: nextRefresh, expiry: nextExpiry }
+            saveRevoked(rev)
+            logEvent('cred/renewed', { writtenTo, prevAccess, nextAccess, nextExpiry })
+            return { nextAccess, nextRefresh, nextExpiry, writtenTo }
+          }
+
+          // Helper command for tests to simulate agy renewing the active machine login.
+          if (args[0] === 'check-renew') {
+            const tag = args[1] || `gen${Date.now()}`
+            const res = renewCredential(startupCred, tag)
+            process.stdout.write(JSON.stringify(res) + '\n')
+            process.exit(0)
+          }
+
+          const MODEL_NAMES = {
+            'gemini-4-neon': 'Gemini 4 Neon',
+            'gemini-3.1-pro': 'Gemini 3.1 Pro',
+            'gemini-3-flash': 'Gemini 3 Flash',
+            'claude-sonnet-4-6': 'Claude Sonnet 4.6',
+            'gpt-5.2': 'GPT 5.2'
+          }
+          const DEFAULT_MODELS = ['gemini-4-neon', 'gemini-3.1-pro', 'gemini-3-flash', 'claude-sonnet-4-6']
+
+          function getAccountCfg() {
+            const sc = readScenario()
+            const cfg = sc.accounts?.[startupAccount] || {
+              models: DEFAULT_MODELS,
+              defaultModel: 'gemini-4-neon',
+              resumeMode: 'ok'
+            }
+            return { scenario: sc, cfg }
+          }
+
+          function formatResetIn(cfg) {
+            if (typeof cfg.quotaResetAtMs === 'number' && Number.isFinite(cfg.quotaResetAtMs)) {
+              const diffSec = Math.max(60, Math.round((cfg.quotaResetAtMs - Date.now()) / 1000))
+              const h = Math.floor(diffSec / 3600)
+              const m = Math.floor((diffSec % 3600) / 60)
+              const s = diffSec % 60
+              return `${h}h${m}m${s}s`
+            }
+            return cfg.quotaResetIn || '4h0m0s'
+          }
+
+          function makeModelPayload(availableIds, currentId) {
+            const availableModels = availableIds.map((id) => ({ modelId: id, name: MODEL_NAMES[id] || id }))
+            const configOptions = [
+              {
+                id: 'mode',
+                category: 'mode',
+                name: 'Permission mode',
+                type: 'select',
+                currentValue: 'default',
+                options: [{ value: 'default', name: 'Default' }]
+              },
+              {
+                id: 'model',
+                category: 'model',
+                name: 'Model',
+                type: 'select',
+                currentValue: currentId,
+                options: availableIds.map((id) => ({ value: id, name: MODEL_NAMES[id] || id }))
+              }
+            ]
+            return { models: { availableModels, currentModelId: currentId }, configOptions }
+          }
+
+          logEvent('start', { args, appDataDir, geminiDir, cwd: process.cwd(), paneKey: process.env.ORCA_PANE_KEY || null })
+          process.on('exit', (code) => logEvent('exit', { code }))
+          for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+            process.on(sig, () => {
+              logEvent('signal', { signal: sig })
+              process.exit(0)
+            })
+          }
+
+          const revokedAtStart = isTokenRevoked(startupCred)
+
+          // 1. USAGE mode
+          if (args.includes('usage') || args.includes('/usage')) {
+            const { cfg } = getAccountCfg()
+            const logFileArg = argValue('--log-file')
+            if (revokedAtStart) {
+              logEvent('auth_refused', { mode: 'usage', reason: 'revoked_token' })
+              process.stderr.write('Authentication expired or revoked. Please sign in again.\n')
+              process.exit(1)
+            }
+            const holdMs = Number(cfg.usageHoldMs || 0)
+            if (holdMs > 0) {
+              logEvent('usage/hold_start', { holdMs })
+              const end = Date.now() + holdMs
+              const releaseFile = cfg.usageReleaseFile
+              while (Date.now() < end) {
+                if (releaseFile && existsSync(releaseFile)) break
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
+              }
+              logEvent('usage/hold_end', { heldMs: Math.max(0, holdMs - Math.max(0, end - Date.now())) })
+            }
+            let renewed = false
+            const isExpired = startupCred.expiry && Date.parse(startupCred.expiry) < Date.now()
+            if (isExpired || cfg.renewOnUsage) {
+              renewCredential(startupCred, cfg.renewTag || `renewed-${Date.now()}`)
+              renewed = true
+            }
+            if (logFileArg && startupCred.email) {
+              try {
+                mkdirSync(dirname(logFileArg), { recursive: true })
+                appendFileSync(logFileArg, `Authenticated as ${startupCred.email} (consumer)\n`)
+              } catch {}
+            }
+            const defRem = typeof cfg.usageRemainingFraction === 'number' ? cfg.usageRemainingFraction : 0.9
+            const gem5h = typeof cfg.gemini5hRemaining === 'number' ? cfg.gemini5hRemaining : defRem
+            const gemWk = typeof cfg.geminiWeeklyRemaining === 'number' ? cfg.geminiWeeklyRemaining : defRem
+            const tp5h = typeof cfg.tp5hRemaining === 'number' ? cfg.tp5hRemaining : 0.9
+            const tpWk = typeof cfg.tpWeeklyRemaining === 'number' ? cfg.tpWeeklyRemaining : 0.9
+            const gemReset =
+              cfg.geminiResetTime ||
+              (typeof cfg.quotaResetAtMs === 'number' ? new Date(cfg.quotaResetAtMs).toISOString() : null) ||
+              new Date(Date.now() + 4 * 3600 * 1000).toISOString()
+            const tpReset = cfg.tpResetTime || new Date(Date.now() + 4 * 3600 * 1000).toISOString()
+            logEvent('usage', { gem5h, gemWk, tp5h, tpWk, renewed, hasLogFile: Boolean(logFileArg) })
+            process.stdout.write(
+              `${JSON.stringify({
+                status: 'SUCCESS',
+                command: {
+                  name: 'usage',
+                  data: {
+                    groups: [
+                      {
+                        name: 'Gemini',
+                        buckets: [
+                          { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: gem5h, reset_time: gemReset },
+                          { id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: gemWk, reset_time: gemReset }
+                        ]
+                      },
+                      {
+                        name: 'Claude / GPT',
+                        buckets: [
+                          { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: tp5h, reset_time: tpReset },
+                          { id: '3p-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: tpWk, reset_time: tpReset }
+                        ]
+                      }
+                    ]
+                  }
+                }
+              })}\n`
+            )
+            process.exit(0)
+          }
+
+          // 2. ACP mode (Chat & Structured Workers)
+          if (args.includes('acp')) {
+            const sessions = new Map()
+            const send = (frame) => process.stdout.write(`${JSON.stringify(frame)}\n`)
+            const reply = (id, result) => send({ jsonrpc: '2.0', id, result })
+            const fail = (id, code, message, data) =>
+              send({ jsonrpc: '2.0', id, error: { code, message, ...(data !== undefined ? { data } : {}) } })
+            const notify = (method, params) => send({ jsonrpc: '2.0', method, params })
+            const extractPromptText = (params) => {
+              const p = params?.prompt
+              if (typeof p === 'string') return p
+              if (Array.isArray(p)) return p.map((x) => (typeof x === 'string' ? x : x?.text || '')).filter(Boolean).join('\n')
+              return ''
+            }
+            const readTranscriptContext = (sessionId, needle) => {
+              for (const dir of [appDataDir, cliDir]) {
+                const p = join(dir, 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl')
+                if (existsSync(p)) {
+                  try {
+                    const text = readFileSync(p, 'utf8')
+                    return { exists: true, stepCount: text.trim().split('\n').filter(Boolean).length, hasNeedle: needle ? text.includes(needle) : false }
+                  } catch {}
+                }
+              }
+              return { exists: false, stepCount: 0, hasNeedle: false }
+            }
+            const writeTranscriptTurn = (sessionId, userText, assistantText, model) => {
+              const st = sessions.get(sessionId) || { stepIndex: 0 }
+              const nowIso = new Date().toISOString()
+              const lines = [
+                JSON.stringify({ step_index: st.stepIndex++, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>\n${userText}\n</USER_REQUEST>`, created_at: nowIso }),
+                JSON.stringify({ step_index: st.stepIndex++, source: 'MODEL', type: 'PLANNER_RESPONSE', content: assistantText, model, created_at: nowIso })
+              ]
+              for (const dir of new Set([appDataDir, cliDir])) {
+                try {
+                  const logsDir = join(dir, 'brain', sessionId, '.system_generated', 'logs')
+                  mkdirSync(logsDir, { recursive: true })
+                  appendFileSync(join(logsDir, 'transcript.jsonl'), `${lines.join('\n')}\n`)
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> agy.mjs <<'END_FIXTURE'
+                  const convDir = join(dir, 'conversations')
+                  mkdirSync(convDir, { recursive: true })
+                  const dbPath = join(convDir, `${sessionId}.db`)
+                  if (!existsSync(dbPath)) writeFileSync(dbPath, '')
+                } catch {}
+              }
+            }
+            createInterface({ input: process.stdin }).on('line', async (raw) => {
+              const line = raw.trim()
+              if (!line) return
+              let frame
+              try { frame = JSON.parse(line) } catch { return }
+              const { id, method, params } = frame
+              if (!method) return
+              const { scenario, cfg } = getAccountCfg()
+              if (method === 'initialize') {
+                logEvent('initialize', { caseName: scenario.caseName })
+                reply(id, {
+                  protocolVersion: 1,
+                  agentInfo: { name: 'Antigravity ACP Server', version: '1.7.0' },
+                  agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, list: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } }
+                })
+                return
+              }
+              if (method === 'session/list') { reply(id, { sessions: [] }); return }
+              if (method === 'session/new') {
+                const sessionId = `syn-${startupAccount}-${randomUUID().slice(0, 8)}`
+                const models = cfg.models || DEFAULT_MODELS
+                const current = cfg.defaultModel || models[0]
+                sessions.set(sessionId, { model: current, stepIndex: 0, turns: 0 })
+                logEvent('session/new', { caseName: scenario.caseName, sessionId, currentModelId: current })
+                reply(id, { sessionId, ...makeModelPayload(models, current) })
+                return
+              }
+              if (method === 'session/resume' || method === 'session/load') {
+                const sessionId = params?.sessionId || `syn-${startupAccount}-${randomUUID().slice(0, 8)}`
+                const models = cfg.models || DEFAULT_MODELS
+                const current = cfg.defaultModel || models[0]
+                if (!sessions.has(sessionId)) sessions.set(sessionId, { model: current, stepIndex: 0, turns: 0 })
+                logEvent(method, { caseName: scenario.caseName, sessionId, currentModelId: current })
+                reply(id, makeModelPayload(models, current))
+                return
+              }
+              if (method === 'session/set_model' || method === 'session/set_config_option') {
+                const sessionId = params?.sessionId
+                const configId = method === 'session/set_config_option' ? params?.configId : 'model'
+                const value = method === 'session/set_config_option' ? params?.value : params?.modelId
+                const st = sessions.get(sessionId)
+                if (st && configId === 'model' && value) st.model = value
+                const models = cfg.models || DEFAULT_MODELS
+                const current = st?.model || value || cfg.defaultModel || models[0]
+                reply(id, method === 'session/set_config_option' ? { configOptions: makeModelPayload(models, current).configOptions } : {})
+                return
+              }
+              if (method === 'session/prompt') {
+                const sessionId = params?.sessionId
+                const st = sessions.get(sessionId) || { model: cfg.defaultModel || 'gemini-4-neon', stepIndex: 0, turns: 0 }
+                st.turns += 1
+                sessions.set(sessionId, st)
+                const promptText = extractPromptText(params)
+                if (revokedAtStart) {
+                  logEvent('auth_refused', { mode: 'acp', sessionId, reason: 'revoked_token' })
+                  fail(id, -32001, 'Authentication expired or revoked. Please sign in again.')
+                  return
+                }
+                const triggerPattern = cfg.quotaTrigger || ''
+                const hitLimit =
+                  cfg.alwaysQuotaLimit === true ||
+                  (triggerPattern && promptText.includes(triggerPattern)) ||
+                  (typeof cfg.quotaLimitOnTurn === 'number' && st.turns >= cfg.quotaLimitOnTurn)
+                const tx = readTranscriptContext(sessionId, scenario.contextNeedle || 'CTX-MARKER-')
+                const hasPriorContext = promptText.includes(scenario.contextNeedle || 'CTX-MARKER-') || tx.hasNeedle
+                logEvent('session/prompt', { caseName: scenario.caseName, sessionId, model: st.model, turn: st.turns, hitLimit, hasPriorContext, promptPreview: promptText.slice(0, 200) })
+                if (hitLimit) {
+                  const resetSpec = formatResetIn(cfg)
+                  const notice = `\n\u26a0 Individual quota reached. Resets in ${resetSpec}.\n`
+                  logEvent('session/quota_refusal', { sessionId, model: st.model, resetSpec })
+                  writeTranscriptTurn(sessionId, promptText, notice, st.model)
+                  notify('session/update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', messageId: `step-${st.stepIndex + 1}`, content: { type: 'text', text: notice } } })
+                  reply(id, { stopReason: 'end_turn' })
+                  return
+                }
+                const replyText = `Standin reply from account ${startupAccount} on ${st.model} (session ${sessionId}, token=${startupCred.accessToken}, priorContext=${hasPriorContext}).`
+                notify('session/update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', messageId: `step-${st.stepIndex + 1}`, content: { type: 'text', text: replyText } } })
+                writeTranscriptTurn(sessionId, promptText, replyText, st.model)
+                reply(id, { stopReason: 'end_turn' })
+                return
+              }
+              if (method === 'session/cancel' || method === 'session/close') {
+                if (id !== undefined) reply(id, {})
+                return
+              }
+              if (id !== undefined) fail(id, -32601, `Method not found: ${method}`)
+            })
+            process.stdin.on('end', () => process.exit(0))
+          } else {
+            // 3. Interactive TUI mode
+            if (revokedAtStart) {
+              logEvent('auth_refused', { mode: 'tui', reason: 'revoked_token' })
+              process.stderr.write('Authentication expired or revoked. Please sign in again.\n')
+              process.exit(1)
+            }
+            const resumeArg = argValue('--conversation') || argValue('--resume') || argValue('-r')
+            const convId = resumeArg || randomUUID()
+            const model = argValue('--model') || argValue('-model') || 'gemini-4-neon'
+            const hooksJsonPath = join(HOME, '.gemini', 'config', 'hooks.json')
+            const paneKey = process.env.ORCA_PANE_KEY || null
+            const tuiTranscriptPath = join(cliDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl')
+
+            function appendTuiTranscript(userText) {
+              try {
+                mkdirSync(dirname(tuiTranscriptPath), { recursive: true })
+                const entry = JSON.stringify({
+                  step_index: 0,
+                  source: 'USER_EXPLICIT',
+                  type: 'USER_INPUT',
+                  content: `<USER_REQUEST>\n${userText}\n</USER_REQUEST>`,
+                  created_at: new Date().toISOString()
+                })
+                appendFileSync(tuiTranscriptPath, `${entry}\n`)
+                const presenceDir = join(cliDir, 'presence')
+                mkdirSync(presenceDir, { recursive: true })
+                writeFileSync(join(presenceDir, `${convId}.lock`), `${parentPid}\n`)
+              } catch {}
+            }
+
+            function runAgyHook(eventName, payloadObj) {
+              const results = []
+              let hookCount = 0
+              if (existsSync(hooksJsonPath)) {
+                try {
+                  const cfg = JSON.parse(readFileSync(hooksJsonPath, 'utf8'))
+                  const payload = JSON.stringify({ transcript_path: tuiTranscriptPath, ...payloadObj })
+                  for (const bundle of Object.values(cfg || {})) {
+                    const entries = bundle?.[eventName]
+                    if (!Array.isArray(entries)) continue
+                    for (const h of entries) {
+                      if (h?.type === 'command' && typeof h.command === 'string' && h.command.trim()) {
+                        hookCount += 1
+                        const cmd = h.command.replace(/ORCA_HOOK_AGENT_PID="\$\{PPID:-\}"/g, `ORCA_HOOK_AGENT_PID="${parentPid}"`)
+                        const r = spawnSync('cmd.exe', ['/d', '/s', '/c', cmd], {
+                          input: payload,
+                          encoding: 'utf8',
+                          timeout: 6000,
+                          env: { ...process.env, ORCA_HOOK_AGENT_PID: String(parentPid) }
+                        })
+                        results.push({ status: r.status, stderr: (r.stderr || '').slice(0, 160) })
+                      }
+                    }
+                  }
+                } catch (e) {
+                  results.push({ error: String(e) })
+                }
+              }
+              logEvent('tui/hook', { eventName, convId, hookCount, results, paneKey })
+            }
+
+            logEvent('tui/start', { convId, resumed: Boolean(resumeArg), model, paneKey })
+            process.stdout.write(
+              `\x1b[?2004h\n────────────\n> \n────────────\n? for shortcuts\nAGY_TUI_READY account=${startupAccount} token=${startupCred.accessToken} conv=${convId} resumed=${Boolean(resumeArg)}\n`
+            )
+            const initialPrompt = argValue('--prompt-interactive') || argValue('-i') || (resumeArg ? 'resumed' : 'ready')
+            appendTuiTranscript(initialPrompt)
+            runAgyHook('PreInvocation', { conversation_id: convId, model, lastUserInput: initialPrompt })
+            runAgyHook('Stop', { conversation_id: convId, model, fullyIdle: true, terminationReason: 'COMPLETE' })
+
+            let turnNum = 0
+            function runTerminalTurn(raw) {
+              const text = raw.replace(/\x1b\[200~|\x1b\[201~/g, '').trim()
+              if (!text) return
+              if (text === 'QA_EXIT') {
+                logEvent('tui/exit_cmd', { convId, paneKey })
+                process.exit(0)
+              }
+              turnNum += 1
+              const { cfg } = getAccountCfg()
+              const hitLimit =
+                cfg.tuiAlwaysQuotaLimit === true ||
+                (cfg.tuiQuotaTrigger && text.includes(cfg.tuiQuotaTrigger)) ||
+                text.includes('TRIGGER_LIMIT')
+              logEvent('tui/prompt', { convId, resumed: Boolean(resumeArg), turn: turnNum, model, text: text.slice(0, 200), hitLimit, paneKey })
+              appendTuiTranscript(text)
+              runAgyHook('PreInvocation', { conversation_id: convId, model, lastUserInput: text })
+              setTimeout(() => {
+                if (hitLimit) {
+                  const resetSpec = formatResetIn(cfg)
+                  const errMsg = `Individual quota reached. Resets in ${resetSpec}.`
+                  logEvent('tui/quota_refusal', { convId, model, resetSpec, paneKey })
+                  process.stdout.write(`\n\u26a0 ${errMsg}\n`)
+                  runAgyHook('Stop', { conversation_id: convId, model, fullyIdle: true, terminationReason: 'ERROR', error: errMsg })
+                } else {
+                  process.stdout.write(`TUI_REPLY account=${startupAccount} token=${startupCred.accessToken} conv=${convId} text=${text}\n`)
+                  runAgyHook('Stop', { conversation_id: convId, model, fullyIdle: true, terminationReason: 'COMPLETE' })
+                }
+              }, 250)
+            }
+
+            if (!resumeArg && !['ready', 'resumed'].includes(initialPrompt)) {
+              setTimeout(() => runTerminalTurn(initialPrompt), 400)
+            }
+
+            let buf = ''
+            let inPaste = false
+            let pasteBuf = ''
+            process.stdin.setEncoding('utf8')
+            process.stdin.on('data', (chunk) => {
+              buf += chunk
+              while (buf.length > 0) {
+                if (inPaste) {
+                  const endIdx = buf.indexOf('\x1b[201~')
+                  if (endIdx < 0) { pasteBuf += buf; buf = ''; break }
+                  pasteBuf += buf.slice(0, endIdx)
+                  buf = buf.slice(endIdx + 6)
+                  inPaste = false
+                  continue
+                }
+                const startIdx = buf.indexOf('\x1b[200~')
+                const nlIdx = buf.search(/[\r\n]/)
+                if (startIdx >= 0 && (nlIdx < 0 || startIdx < nlIdx)) {
+                  pasteBuf += buf.slice(0, startIdx)
+                  buf = buf.slice(startIdx + 6)
+                  inPaste = true
+                  continue
+                }
+                if (nlIdx < 0) break
+                const line = pasteBuf + buf.slice(0, nlIdx)
+                pasteBuf = ''
+                buf = buf.slice(nlIdx + 1)
+                if (line.trim()) runTerminalTurn(line)
+              }
+            })
+            process.stdin.on('end', () => {
+              logEvent('tui/stdin_close', { convId, paneKey })
+              process.exit(0)
+            })
+          }
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> codex.mjs <<'END_FIXTURE'
+          #!/usr/bin/env node
+          import { spawnSync } from 'node:child_process'
+          import { randomUUID } from 'node:crypto'
+          import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+          import { dirname, join } from 'node:path'
+
+          const args = process.argv.slice(2)
+          const parentPid = Number(process.env.CHECK_AGENT_PID || process.pid)
+
+          if (args.includes('--version') || args.includes('-v') || args.includes('-V')) {
+            process.stdout.write('codex-cli 0.177.3\n')
+            process.exit(0)
+          }
+
+          const HOME = process.env.USERPROFILE || process.env.HOME || ''
+          const codexHome = process.env.CODEX_HOME || join(HOME, '.codex')
+          const checkRoot = process.env.CHECK_ROOT || dirname(HOME)
+          const logPath = process.env.CHECK_CODEX_LOG || join(checkRoot, 'codex-events.jsonl')
+          const paneKey = process.env.ORCA_PANE_KEY || null
+
+          function readCodexAccount() {
+            try {
+              const authPath = join(codexHome, 'auth.json')
+              if (!existsSync(authPath)) return { account: 'none', email: null }
+              const raw = JSON.parse(readFileSync(authPath, 'utf8'))
+              const tok = raw.tokens?.id_token || raw.tokens?.access_token
+              if (typeof tok === 'string') {
+                const parts = tok.split('.')
+                if (parts.length === 3) {
+                  const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
+                  const acctId = claims['https://api.openai.com/auth']?.chatgpt_account_id || raw.tokens?.account_id || 'unknown'
+                  return { account: acctId, email: claims.email || null }
+                }
+              }
+              return { account: raw.tokens?.account_id || 'unknown', email: null }
+            } catch {
+              return { account: 'error', email: null }
+            }
+          }
+
+          const { account, email } = readCodexAccount()
+
+          let resumeId = null
+          for (let i = 0; i < args.length; i += 1) {
+            if (args[i] === 'resume' && args[i + 1] && !args[i + 1].startsWith('-')) {
+              resumeId = args[i + 1]
+              break
+            }
+          }
+          const sessionId = resumeId || randomUUID()
+          const rolloutDir = join(codexHome, 'sessions', '2026', '12', '30')
+          const rolloutPath = join(rolloutDir, `rollout-2026-12-30T13-00-00-${sessionId}.jsonl`)
+
+          function logEvent(event, extra = {}) {
+            try {
+              mkdirSync(dirname(logPath), { recursive: true })
+              appendFileSync(
+                logPath,
+                `${JSON.stringify({ ts: new Date().toISOString(), ms: Date.now(), pid: parentPid, account, email, codexHome, sessionId, resumed: Boolean(resumeId), paneKey, event, ...extra })}\n`
+              )
+            } catch {}
+          }
+
+          function appendRollout(type, text) {
+            try {
+              mkdirSync(rolloutDir, { recursive: true })
+              appendFileSync(
+                rolloutPath,
+                `${JSON.stringify({ timestamp: new Date().toISOString(), type, session_id: sessionId, account, text })}\n`
+              )
+            } catch {}
+          }
+
+          function runCodexHook(eventName, extra = {}) {
+            const candidates = [join(codexHome, 'hooks.json'), join(HOME, '.codex', 'hooks.json')]
+            const hooksFile = candidates.find((p) => existsSync(p))
+            const results = []
+            if (hooksFile) {
+              try {
+                const cfg = JSON.parse(readFileSync(hooksFile, 'utf8'))
+                const groups = cfg?.hooks?.[eventName] || []
+                const payload = JSON.stringify({
+                  hook_event_name: eventName,
+                  session_id: sessionId,
+                  transcript_path: rolloutPath,
+                  cwd: process.cwd(),
+                  model: 'gpt-5.4',
+                  ...extra
+                })
+                for (const grp of groups) {
+                  const list = Array.isArray(grp?.hooks) ? grp.hooks : [grp]
+                  for (const h of list) {
+                    if (h?.type === 'command' && typeof h.command === 'string' && h.command.trim()) {
+                      const cmd = h.command.trim()
+                      const r =
+                        !cmd.includes(' ') && /\.cmd$/i.test(cmd)
+                          ? spawnSync('cmd.exe', ['/d', '/c', cmd.replaceAll('/', '\\')], {
+                              input: payload,
+                              encoding: 'utf8',
+                              timeout: 6000,
+                              env: { ...process.env, ORCA_HOOK_AGENT_PID: String(parentPid) }
+                            })
+                          : spawnSync('cmd.exe', ['/d', '/s', '/c', cmd], {
+                              input: payload,
+                              encoding: 'utf8',
+                              timeout: 6000,
+                              env: { ...process.env, ORCA_HOOK_AGENT_PID: String(parentPid) }
+                            })
+                      results.push({ status: r.status, stderr: (r.stderr || '').slice(0, 140) })
+                    }
+                  }
+                }
+              } catch (e) {
+                results.push({ error: String(e) })
+              }
+            }
+            logEvent('codex/hook', { eventName, hooksFile: hooksFile || null, results })
+          }
+
+          logEvent('codex/start', { args, cwd: process.cwd(), rolloutPath })
+          appendRollout('session_meta', `started on ${account}`)
+          runCodexHook('SessionStart')
+          runCodexHook('Stop')
+          process.stdout.write(`CODEX_READY account=${account} conv=${sessionId} resumed=${Boolean(resumeId)}\n`)
+
+          process.on('exit', (code) => logEvent('codex/exit', { code }))
+          for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+            process.on(sig, () => {
+              logEvent('codex/signal', { signal: sig })
+              process.exit(0)
+            })
+          }
+
+          let buf = ''
+          process.stdin.setEncoding('utf8')
+          process.stdin.on('data', (chunk) => {
+            buf += chunk
+            let nl
+            while ((nl = buf.search(/[\r\n]/)) >= 0) {
+              const raw = buf.slice(0, nl)
+              buf = buf.slice(nl + 1)
+              const text = raw.replace(/\x1b\[200~|\x1b\[201~/g, '').trim()
+              if (!text) continue
+              if (text === 'QA_EXIT') {
+                logEvent('codex/exit_cmd')
+                process.exit(0)
+              }
+              logEvent('codex/prompt', { text: text.slice(0, 200) })
+              appendRollout('user_message', text)
+              runCodexHook('UserPromptSubmit', { prompt: text })
+              process.stdout.write(`CODEX_REPLY account=${account} conv=${sessionId} text=${text}\n`)
+              appendRollout('assistant_message', `reply:${account}:${text}`)
+              runCodexHook('Stop')
+            }
+          })
+          process.stdin.on('end', () => process.exit(0))
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> claude.mjs <<'END_FIXTURE'
+          #!/usr/bin/env node
+          import { spawnSync } from 'node:child_process'
+          import { randomUUID } from 'node:crypto'
+          import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+          import { dirname, join } from 'node:path'
+
+          const args = process.argv.slice(2)
+          const parentPid = Number(process.env.CHECK_AGENT_PID || process.pid)
+
+          if (args.includes('--version') || args.includes('-v') || args.includes('-V')) {
+            process.stdout.write('2.1.354 (Claude Code)\n')
+            process.exit(0)
+          }
+
+          const HOME = process.env.USERPROFILE || process.env.HOME || ''
+          const configDir = process.env.CLAUDE_CONFIG_DIR || join(HOME, '.claude')
+          const checkRoot = process.env.CHECK_ROOT || dirname(HOME)
+          const logPath = process.env.CHECK_CLAUDE_LOG || join(checkRoot, 'claude-events.jsonl')
+          const paneKey = process.env.ORCA_PANE_KEY || null
+
+          function readClaudeAccount() {
+            for (const cand of [join(configDir, '.claude.json'), join(HOME, '.claude.json')]) {
+              try {
+                if (!existsSync(cand)) continue
+                const raw = JSON.parse(readFileSync(cand, 'utf8'))
+                if (raw?.oauthAccount?.emailAddress) {
+                  return {
+                    account: raw.oauthAccount.emailAddress,
+                    org: raw.oauthAccount.organizationName || null
+                  }
+                }
+              } catch {}
+            }
+            return { account: 'system', org: null }
+          }
+
+          const { account, org } = readClaudeAccount()
+
+          function argValue(flag) {
+            const eq = args.find((a) => a.startsWith(`${flag}=`))
+            if (eq) return eq.slice(flag.length + 1)
+            const idx = args.indexOf(flag)
+            return idx !== -1 ? args[idx + 1] : undefined
+          }
+
+          const resumeId = argValue('--resume') || argValue('-r') || null
+          const sessionId = resumeId || randomUUID()
+          const transcriptDir = join(configDir, 'projects', 'sample-repo')
+          const transcriptPath = join(transcriptDir, `${sessionId}.jsonl`)
+
+          function logEvent(event, extra = {}) {
+            try {
+              mkdirSync(dirname(logPath), { recursive: true })
+              appendFileSync(
+                logPath,
+                `${JSON.stringify({ ts: new Date().toISOString(), ms: Date.now(), pid: parentPid, account, org, configDir, sessionId, resumed: Boolean(resumeId), paneKey, event, ...extra })}\n`
+              )
+            } catch {}
+          }
+
+          function appendTranscript(role, text) {
+            try {
+              mkdirSync(transcriptDir, { recursive: true })
+              appendFileSync(
+                transcriptPath,
+                `${JSON.stringify({ timestamp: new Date().toISOString(), type: role, sessionId, account, text })}\n`
+              )
+            } catch {}
+          }
+
+          function runClaudeHook(eventName, extra = {}) {
+            const candidates = [join(configDir, 'settings.json'), join(HOME, '.claude', 'settings.json')]
+            const settingsFile = candidates.find((p) => existsSync(p))
+            const results = []
+            if (settingsFile) {
+              try {
+                const cfg = JSON.parse(readFileSync(settingsFile, 'utf8'))
+                const groups = cfg?.hooks?.[eventName] || []
+                const payload = JSON.stringify({
+                  hook_event_name: eventName,
+                  session_id: sessionId,
+                  transcript_path: transcriptPath,
+                  cwd: process.cwd(),
+                  model: 'claude-sonnet-4-6',
+                  ...extra
+                })
+                for (const grp of groups) {
+                  const list = Array.isArray(grp?.hooks) ? grp.hooks : [grp]
+                  for (const h of list) {
+                    if (h?.type === 'command' && typeof h.command === 'string' && h.command.trim()) {
+                      const r = Array.isArray(h.args)
+                        ? spawnSync(h.command, h.args, {
+                            input: payload,
+                            encoding: 'utf8',
+                            timeout: 6000,
+                            env: { ...process.env, ORCA_HOOK_AGENT_PID: String(parentPid) }
+                          })
+                        : spawnSync('cmd.exe', ['/d', '/s', '/c', h.command], {
+                            input: payload,
+                            encoding: 'utf8',
+                            timeout: 6000,
+                            env: { ...process.env, ORCA_HOOK_AGENT_PID: String(parentPid) }
+                          })
+                      results.push({ status: r.status, stderr: (r.stderr || '').slice(0, 140) })
+                    }
+                  }
+                }
+              } catch (e) {
+                results.push({ error: String(e) })
+              }
+            }
+            logEvent('claude/hook', { eventName, settingsFile: settingsFile || null, results })
+          }
+
+          logEvent('claude/start', { args, cwd: process.cwd(), transcriptPath })
+          appendTranscript('system', `started on ${account}`)
+          runClaudeHook('SessionStart')
+          runClaudeHook('Stop')
+          process.stdout.write(`CLAUDE_READY account=${account} conv=${sessionId} resumed=${Boolean(resumeId)}\n`)
+
+          process.on('exit', (code) => logEvent('claude/exit', { code }))
+          for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+            process.on(sig, () => {
+              logEvent('claude/signal', { signal: sig })
+              process.exit(0)
+            })
+          }
+
+          let buf = ''
+          process.stdin.setEncoding('utf8')
+          process.stdin.on('data', (chunk) => {
+            buf += chunk
+            let nl
+            while ((nl = buf.search(/[\r\n]/)) >= 0) {
+              const raw = buf.slice(0, nl)
+              buf = buf.slice(nl + 1)
+              const text = raw.replace(/\x1b\[200~|\x1b\[201~/g, '').trim()
+              if (!text) continue
+              if (text === 'QA_EXIT') {
+                logEvent('claude/exit_cmd')
+                process.exit(0)
+              }
+              logEvent('claude/prompt', { text: text.slice(0, 200) })
+              appendTranscript('user', text)
+              runClaudeHook('UserPromptSubmit', { prompt: text })
+              process.stdout.write(`CLAUDE_REPLY account=${account} conv=${sessionId} text=${text}\n`)
+              appendTranscript('assistant', `reply:${account}:${text}`)
+              runClaudeHook('Stop')
+            }
+          })
+          process.stdin.on('end', () => process.exit(0))
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> prepare-run.mjs <<'END_FIXTURE'
+          #!/usr/bin/env node
+          import { execFileSync } from 'node:child_process'
+          import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+          import { join, resolve } from 'node:path'
+
+          const positional = []
+          let autoSwitchOn = true
+          let agySwitchPolicy = 'ask'
+          let claudeSwitchPolicy = 'ask'
+          let agentDefaultSurface = 'terminal'
+
+          for (let i = 2; i < process.argv.length; i += 1) {
+            const a = process.argv[i]
+            if (a === '--auto-switch-off') autoSwitchOn = false
+            else if (a === '--agy-policy') agySwitchPolicy = process.argv[++i]
+            else if (a === '--claude-policy') claudeSwitchPolicy = process.argv[++i]
+            else if (a === '--surface') agentDefaultSurface = process.argv[++i]
+            else positional.push(a)
+          }
+
+          const [runDirArg, binDirArg] = positional
+          if (!runDirArg || !binDirArg) {
+            console.error('Usage: node prepare-run.mjs <runDir> <binDir> [options]')
+            process.exit(2)
+          }
+
+          const runDir = resolve(runDirArg)
+          const binDir = resolve(binDirArg)
+          const homeDir = join(runDir, 'home')
+          const userData = join(runDir, 'userData')
+          const repoDir = join(homeDir, 'sample-repo')
+          const wsDir = join(runDir, 'workspaces')
+          const tmpDir = join(runDir, 'tmp')
+          const emptyGitConfig = join(runDir, 'empty.gitconfig')
+
+          if (existsSync(join(userData, 'orca-data.json'))) {
+            throw new Error(`Refusing to reuse existing userData: ${userData}`)
+          }
+
+          mkdirSync(runDir, { recursive: true })
+          writeFileSync(emptyGitConfig, '')
+          for (const d of [
+            homeDir,
+            join(homeDir, '.codex'),
+            join(homeDir, '.claude'),
+            join(homeDir, '.gemini', 'antigravity-cli'),
+            join(homeDir, '.gemini', 'config'),
+            join(homeDir, '.config'),
+            join(homeDir, '.local', 'share'),
+            join(homeDir, '.local', 'state'),
+            join(homeDir, '.cache'),
+            join(homeDir, 'AppData', 'Roaming'),
+            join(homeDir, 'AppData', 'Local'),
+            userData,
+            repoDir,
+            wsDir,
+            tmpDir
+          ]) {
+            if (existsSync(d) && lstatSync(d).isSymbolicLink()) {
+              throw new Error(`Refusing to write through link: ${d}`)
+            }
+            mkdirSync(d, { recursive: true })
+          }
+
+          const gitEnv = {
+            ...process.env,
+            HOME: homeDir,
+            USERPROFILE: homeDir,
+            GIT_CONFIG_GLOBAL: emptyGitConfig,
+            GIT_CONFIG_NOSYSTEM: '1'
+          }
+          writeFileSync(join(repoDir, 'README.md'), '# Sample Repo\n\nTemporary repository for desktop account checks.\n')
+          execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repoDir, env: gitEnv })
+          execFileSync('git', ['config', 'user.name', 'Check User'], { cwd: repoDir, env: gitEnv })
+          execFileSync('git', ['config', 'user.email', 'check@example.invalid'], { cwd: repoDir, env: gitEnv })
+          execFileSync('git', ['add', 'README.md'], { cwd: repoDir, env: gitEnv })
+          execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repoDir, env: gitEnv })
+
+          function makeFakeCodexJwt(email, sub, provId) {
+            const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url')
+            const now = Math.floor(Date.now() / 1000)
+            const header = { alg: 'none', typ: 'JWT' }
+            const payload = {
+              email,
+              email_verified: true,
+              sub,
+              iat: now - 60,
+              exp: now + 30 * 86400,
+              'https://api.openai.com/auth': {
+                chatgpt_account_id: provId,
+                chatgpt_plan_type: 'plus',
+                chatgpt_user_id: sub,
+                user_id: sub
+              },
+              'https://api.openai.com/profile': { email, email_verified: true }
+            }
+            return `${b64u(header)}.${b64u(payload)}.synthetic_sig_${provId}`
+          }
+
+          const codexConfigToml = `model = "gpt-5.4"
+          cli_auth_credentials_store = "file"
+          approval_policy = "never"
+          sandbox_mode = "danger-full-access"
+          check_for_update_on_startup = false
+
+          [features]
+          apps = false
+
+          [projects.${JSON.stringify(repoDir)}]
+          trust_level = "trusted"
+          `
+
+          const sysJwt = makeFakeCodexJwt('system@example.invalid', 'user_fake_system', 'acct_fake_system')
+          writeFileSync(join(homeDir, '.codex', 'config.toml'), codexConfigToml)
+          writeFileSync(
+            join(homeDir, '.codex', 'auth.json'),
+            JSON.stringify(
+              {
+                auth_mode: 'chatgpt',
+                OPENAI_API_KEY: null,
+                tokens: {
+                  id_token: sysJwt,
+                  access_token: sysJwt,
+                  refresh_token: 'fake-refresh-system-unique',
+                  account_id: 'acct_fake_system'
+                },
+                last_refresh: new Date().toISOString()
+              },
+              null,
+              2
+            )
+          )
+
+          const nowMs = Date.now()
+          const codexDefs = [
+            { id: 'fake-acct-a', email: 'codex-a@example.invalid', provId: 'acct_fake_a', label: 'Codex Account A' },
+            { id: 'fake-acct-b', email: 'codex-b@example.invalid', provId: 'acct_fake_b', label: 'Codex Account B' }
+          ]
+
+          const codexManagedAccounts = codexDefs.map(({ id, email, provId, label }, i) => {
+            const managedHomePath = join(userData, 'codex-accounts', id, 'home')
+            mkdirSync(managedHomePath, { recursive: true })
+            writeFileSync(join(managedHomePath, '.orca-managed-home'), `${id}\n`)
+            const jwt = makeFakeCodexJwt(email, `user_${id}`, provId)
+            writeFileSync(
+              join(managedHomePath, 'auth.json'),
+              JSON.stringify(
+                {
+                  auth_mode: 'chatgpt',
+                  OPENAI_API_KEY: null,
+                  tokens: {
+                    id_token: jwt,
+                    access_token: jwt,
+                    refresh_token: `fake-refresh-${id}`,
+                    account_id: provId
+                  },
+                  last_refresh: new Date().toISOString()
+                },
+                null,
+                2
+              )
+            )
+            writeFileSync(join(managedHomePath, 'config.toml'), codexConfigToml)
+            return {
+              id,
+              email,
+              displayName: label,
+              managedHomePath,
+              managedHomeRuntime: 'host',
+              providerAccountId: provId,
+              workspaceAccountId: provId,
+              workspaceLabel: 'Plus',
+              chatgptUser: { id: `user_${id}` },
+              createdAt: nowMs - 120_000 + i,
+              updatedAt: nowMs - 120_000 + i,
+              lastAuthenticatedAt: nowMs - 120_000 + i
+            }
+          })
+
+          const claudeBaseSettings = { skipDangerousModePermissionPrompt: true }
+          writeFileSync(join(homeDir, '.claude', 'settings.json'), JSON.stringify(claudeBaseSettings, null, 2))
+          writeFileSync(
+            join(homeDir, '.claude.json'),
+            JSON.stringify(
+              {
+                hasCompletedOnboarding: true,
+                bypassPermissionsModeAccepted: true,
+                projects: {
+                  [repoDir]: {
+                    allowedTools: [],
+                    hasTrustDialogAccepted: true,
+                    hasCompletedProjectOnboarding: true
+                  }
+                }
+              },
+              null,
+              2
+            )
+          )
+
+          const claudeDefs = [
+            { tag: 'a', id: 'qa-claude-a', email: 'claude-a@example.invalid', label: 'Claude Account A' },
+            { tag: 'b', id: 'qa-claude-b', email: 'claude-b@example.invalid', label: 'Claude Account B' }
+          ]
+
+          const claudeManagedAccounts = claudeDefs.map(({ tag, id, email, label }, i) => {
+            const profileHome = join(userData, 'claude-profiles', id, 'home')
+            mkdirSync(profileHome, { recursive: true })
+            const hexTag = Buffer.from(`chk-${tag}`).toString('hex').padStart(12, '0').slice(-12)
+            const accountUuid = `00000000-0000-4000-8000-${hexTag}`
+            const orgUuid = `00000000-0000-4000-9000-${hexTag}`
+            writeFileSync(
+              join(profileHome, '.credentials.json'),
+              JSON.stringify(
+                {
+                  claudeAiOauth: {
+                    accessToken: `sk-ant-oat01-synthetic-oauth-${tag}`,
+                    refreshToken: `sk-ant-ort01-synthetic-refresh-${tag}`,
+                    expiresAt: Date.now() + 30 * 24 * 3600 * 1000,
+                    scopes: ['user:inference', 'user:profile', 'user:sessions:claude_code'],
+                    subscriptionType: 'max',
+                    rateLimitTier: 'default_claude_max_20x'
+                  }
+                },
+                null,
+                2
+              )
+            )
+            writeFileSync(
+              join(profileHome, '.claude.json'),
+              JSON.stringify(
+                {
+                  oauthAccount: {
+                    accountUuid,
+                    emailAddress: email,
+                    organizationUuid: orgUuid,
+                    organizationName: `Org ${tag.toUpperCase()}`,
+                    organizationRole: 'admin',
+                    billingType: 'stripe_subscription',
+                    displayName: label
+                  },
+                  hasCompletedOnboarding: true,
+                  bypassPermissionsModeAccepted: true,
+                  projects: {
+                    [repoDir]: {
+                      allowedTools: [],
+                      hasTrustDialogAccepted: true,
+                      hasCompletedProjectOnboarding: true
+                    }
+                  }
+                },
+                null,
+                2
+              )
+            )
+            writeFileSync(join(profileHome, 'settings.json'), JSON.stringify(claudeBaseSettings, null, 2))
+            return {
+              id,
+              email,
+              displayName: label,
+              managedAuthPath: '',
+              managedAuthRuntime: 'host',
+              authMethod: 'subscription-oauth',
+              organizationUuid: orgUuid,
+              organizationName: `Org ${tag.toUpperCase()}`,
+              createdAt: nowMs - 120_000 + i,
+              updatedAt: nowMs - 120_000 + i,
+              lastAuthenticatedAt: nowMs - 120_000 + i
+            }
+          })
+
+          const repoId = 'repo-sample-repo'
+          const worktreeId = `${repoId}::${repoDir.replaceAll('\\', '/')}`
+
+          const settings = {
+            workspaceDir: wsDir,
+            machineName: 'Windows Desktop Check',
+            agentDefaultSurface,
+            agentStatusHooksEnabled: true,
+            claudeOAuthUsageEnabled: false,
+            codexShareHistoryAcrossAccounts: true,
+            automaticAccountSwitching: autoSwitchOn,
+            nativeChatAutoContinueAfterUsageLimit: true,
+            nativeChatAutoContinueAfterUsageLimitDefaultedOn: true,
+            antigravityAccountSwitchRunningSessions: agySwitchPolicy,
+            claudeAccountSwitchRunningSessions: claudeSwitchPolicy,
+            automaticUpdateMode: 'off',
+            automaticUpdates: false,
+            checkAgentCliUpdates: false,
+            nativeChatProviders: { claude: false, codex: false, antigravity: false },
+            agentCmdOverrides: {
+              antigravity: join(binDir, 'agy.exe'),
+              codex: join(binDir, 'codex.exe'),
+              claude: join(binDir, 'claude.exe')
+            },
+            telemetry: {
+              optedIn: false,
+              installId: '00000000-0000-4000-8000-000000000000',
+              existedBeforeTelemetryRelease: false
+            },
+            automaticAccountSwitchFloors: {
+              codex: nowMs - 60_000,
+              claude: nowMs - 60_000,
+              antigravity: nowMs - 60_000
+            },
+            codexManagedAccounts,
+            activeCodexManagedAccountId: 'fake-acct-a',
+            activeCodexManagedAccountIdsByRuntime: { host: 'fake-acct-a', wsl: {} },
+            claudeManagedAccounts,
+            activeClaudeManagedAccountId: 'qa-claude-a',
+            activeClaudeManagedAccountIdsByRuntime: { host: 'qa-claude-a', wsl: {} },
+            providerAccountOrder: {
+              codex: codexManagedAccounts.map((a) => a.id),
+              claude: claudeManagedAccounts.map((a) => a.id)
+            }
+          }
+
+          const orcaData = {
+            schemaVersion: 2,
+            repos: [
+              {
+                id: repoId,
+                path: repoDir.replaceAll('\\', '/'),
+                displayName: 'sample-repo',
+                badgeColor: '#14b8a6',
+                addedAt: nowMs - 10_000,
+                kind: 'git',
+                agentWorkspaceTrust: 'pre-trust'
+              }
+            ],
+            settings,
+            ui: {
+              activeWorktreeId: worktreeId,
+              activeRepoId: repoId,
+              contextualToursAutoEligible: false,
+              usagePercentageDisplayChangeNoticeDismissed: true
+            },
+            onboarding: {
+              flowVersion: 4,
+              closedAt: nowMs - 5_000,
+              outcome: 'completed',
+              lastCompletedStep: 5
+            }
+          }
+
+          writeFileSync(join(userData, 'orca-data.json'), JSON.stringify(orcaData, null, 2))
+          writeFileSync(join(userData, 'settings.json'), JSON.stringify(settings, null, 2))
+
+          console.log(
+            JSON.stringify(
+              {
+                runDir: realpathSync(runDir),
+                homeDir: realpathSync(homeDir),
+                userData: realpathSync(userData),
+                repoDir: realpathSync(repoDir),
+                worktreeId
+              },
+              null,
+              2
+            )
+          )
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
+          #!/usr/bin/env node
+          import crypto from 'node:crypto'
+          import { execFileSync, spawn, spawnSync } from 'node:child_process'
+          import fs from 'node:fs'
+          import { createRequire } from 'node:module'
+          import path from 'node:path'
+          import { DatabaseSync } from 'node:sqlite'
+
+          const require = createRequire(import.meta.url)
+
+          let casesFilter = []
+          for (let i = 2; i < process.argv.length; i += 1) {
+            if (process.argv[i] === '--cases') {
+              casesFilter = String(process.argv[++i] || '')
+                .split(/[,\s]+/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+            }
+          }
+
+          const WORKTREE = process.env.WORKTREE || process.cwd()
+          const HARNESS_DIR = process.env.HARNESS_DIR || WORKTREE
+          const ORCA_BIN = process.env.ORCA_BIN
+          const TERM_HOST_BIN = process.env.TERM_HOST_BIN || ''
+          const BIN_DIR = process.env.STANDIN_BIN_DIR || path.join(WORKTREE, 'standins')
+          const QA_ROOT = process.env.QA_ROOT
+          const OUT_DIR = process.env.OUT_DIR
+          const CDP_PORT = Number(process.env.CDP_PORT || 9400)
+          const SINK_PORT = Number(process.env.SINK_PORT || 9402)
+          const PW_CORE_PATH = process.env.PW_CORE_PATH || path.join(WORKTREE, 'node_modules', 'playwright-core')
+
+          if (!ORCA_BIN || !QA_ROOT || !OUT_DIR) {
+            console.error('Missing required env vars (ORCA_BIN, QA_ROOT, OUT_DIR)')
+            process.exit(2)
+          }
+
+          const { chromium } = require(PW_CORE_PATH)
+          const CRED_TOOL = path.join(BIN_DIR, 'cred-tool.exe')
+
+          fs.mkdirSync(QA_ROOT, { recursive: true })
+          fs.mkdirSync(OUT_DIR, { recursive: true })
+
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+          const ts = () => new Date().toISOString().slice(11, 23)
+          const log = (msg) => {
+            const line = `[${ts()}] ${msg}`
+            console.log(line)
+            fs.appendFileSync(path.join(OUT_DIR, 'driver.log'), line + '\n')
+          }
+
+          function sha256File(filePath) {
+            if (!filePath || !fs.existsSync(filePath)) return null
+            return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex')
+          }
+
+          const EXPECTED_HOST_SHA = sha256File(TERM_HOST_BIN)
+
+          function credTool(args) {
+            const res = spawnSync(CRED_TOOL, args, { encoding: 'utf8', timeout: 10_000 })
+            return { status: res.status, stdout: (res.stdout || '').trim(), stderr: (res.stderr || '').trim() }
+          }
+
+          function clearCredMan() {
+            credTool(['delete', 'gemini:antigravity'])
+            credTool(['delete', 'gemini:antigravity-unified'])
+            const chk = credTool(['check'])
+            return chk.stdout
+          }
+
+          function readCredMan() {
+            const r = credTool(['read', 'gemini:antigravity'])
+            if (r.status !== 0) return null
+            try {
+              const parsed = JSON.parse(r.stdout)
+              let sub = null
+              let email = parsed.id_token_email || null
+              const idToken = parsed.id_token || parsed.token?.id_token
+              if (typeof idToken === 'string' && idToken.split('.').length === 3) {
+                const claims = JSON.parse(Buffer.from(idToken.split('.')[1], 'base64url').toString('utf8'))
+                sub = claims.sub || null
+                email = claims.email || email
+              }
+              return {
+                sub,
+                email,
+                accessToken: parsed.token?.access_token || null,
+                refreshToken: parsed.token?.refresh_token || null,
+                expiry: parsed.token?.expiry || null
+              }
+            } catch {
+              return { rawLen: r.stdout.length }
+            }
+          }
+
+          function makeFakeAgyCred(sub, gen = 1, expired = false) {
+            const email = `${sub}@example.invalid`
+            const claims = { iss: 'https://accounts.google.com', sub, email, email_verified: true, iat: 1700000000 + gen }
+            return JSON.stringify({
+              auth_method: 'consumer',
+              id_token: `e30.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.synthetic`,
+              token: {
+                access_token: `synthetic-${sub}-g${gen}`,
+                refresh_token: `refresh-${sub}-g${gen}`,
+                expiry: expired ? '2020-01-01T00:00:00Z' : `2034-01-01T00:00:${String(gen % 60).padStart(2, '0')}Z`
+              }
+            })
+          }
+
+          function writeCredMan(sub, gen = 1, expired = false) {
+            const tmp = path.join(QA_ROOT, `cred-seed-${sub}-${Date.now()}.tmp`)
+            fs.writeFileSync(tmp, makeFakeAgyCred(sub, gen, expired), 'utf8')
+            try {
+              const r = credTool(['write', 'gemini:antigravity', 'antigravity', tmp])
+              if (r.status !== 0) throw new Error(`cred-tool write ${sub} failed: ${r.stderr || r.stdout}`)
+            } finally {
+              try { fs.unlinkSync(tmp) } catch {}
+            }
+          }
+
+          function readJsonl(filePath) {
+            if (!fs.existsSync(filePath)) return []
+            return fs
+              .readFileSync(filePath, 'utf8')
+              .split(/\r?\n/)
+              .filter(Boolean)
+              .map((line) => {
+                try { return JSON.parse(line) } catch { return { raw: line } }
+              })
+          }
+
+          function isPidAlive(pid) {
+            if (!pid || pid <= 0) return false
+            const res = spawnSync(
+              'powershell.exe',
+              ['-NoProfile', '-NonInteractive', '-Command', `if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { 'ALIVE' } else { 'DEAD' }`],
+              { encoding: 'utf8', timeout: 8_000 }
+            )
+            return (res.stdout || '').trim() === 'ALIVE'
+          }
+
+          class CaseEnv {
+            constructor(name) {
+              this.name = name
+              this.runDir = path.join(QA_ROOT, 'runs', `${name}-${Date.now().toString(36)}`)
+              fs.mkdirSync(this.runDir, { recursive: true })
+              this.runDir = fs.realpathSync(this.runDir)
+              this.homeDir = path.join(this.runDir, 'home')
+              this.userData = path.join(this.runDir, 'userData')
+              this.repoDir = path.join(this.homeDir, 'sample-repo')
+              this.tmpDir = path.join(this.runDir, 'tmp')
+              this.editorDir = path.join(this.runDir, 'editor')
+              this.emptyGitConfig = path.join(this.runDir, 'empty.gitconfig')
+              this.sinkLogPath = path.join(this.runDir, 'sink.log')
+              this.agyLogPath = path.join(this.runDir, 'agy-events.jsonl')
+              this.codexLogPath = path.join(this.runDir, 'codex-events.jsonl')
+              this.claudeLogPath = path.join(this.runDir, 'claude-events.jsonl')
+              this.scenarioPath = path.join(this.runDir, 'agy-scenario.json')
+              this.revokedPath = path.join(this.runDir, 'agy-revoked.json')
+              this.sinkProc = null
+              this.child = null
+              this.browser = null
+              this.page = null
+              this.cdp = null
+              this.bootCount = 0
+              this.launchEnv = null
+              this.worktreeId = null
+              fs.mkdirSync(this.editorDir, { recursive: true })
+            }
+
+            prepare(extraArgs = []) {
+              const res = spawnSync(
+                process.execPath,
+                [path.join(HARNESS_DIR, 'prepare-run.mjs'), this.runDir, BIN_DIR, ...extraArgs],
+                { encoding: 'utf8', timeout: 40_000 }
+              )
+              if (res.status !== 0) {
+                throw new Error(`prepare-run failed: ${res.stderr || res.stdout}`)
+              }
+              const info = JSON.parse(res.stdout.trim())
+              this.worktreeId = info.worktreeId
+              this.sinkProc = spawn(
+                process.execPath,
+                [path.join(HARNESS_DIR, 'sink-proxy.mjs'), String(SINK_PORT), this.sinkLogPath],
+                { stdio: ['ignore', 'ignore', 'pipe'] }
+              )
+            }
+
+            writeScenario(sc) {
+              fs.writeFileSync(this.scenarioPath, JSON.stringify(sc, null, 2) + '\n', 'utf8')
+            }
+
+            buildEnv() {
+              const drive = path.parse(this.homeDir).root.slice(0, 2)
+              const homePathRest = this.homeDir.slice(2)
+              const cleanPathParts = (process.env.PATH || '')
+                .split(';')
+                .filter((p) => p && !/\\(agy|codex|claude)\\?/i.test(p))
+              const env = {
+                ...process.env,
+                HOME: this.homeDir,
+                USERPROFILE: this.homeDir,
+                HOMEDRIVE: drive,
+                HOMEPATH: homePathRest,
+                APPDATA: path.join(this.homeDir, 'AppData', 'Roaming'),
+                LOCALAPPDATA: path.join(this.homeDir, 'AppData', 'Local'),
+                XDG_CONFIG_HOME: path.join(this.homeDir, '.config'),
+                XDG_DATA_HOME: path.join(this.homeDir, '.local', 'share'),
+                XDG_STATE_HOME: path.join(this.homeDir, '.local', 'state'),
+                XDG_CACHE_HOME: path.join(this.homeDir, '.cache'),
+                CLAUDE_CONFIG_DIR: path.join(this.homeDir, '.claude'),
+                CODEX_HOME: path.join(this.homeDir, '.codex'),
+                TEMP: this.tmpDir,
+                TMP: this.tmpDir,
+                TMPDIR: this.tmpDir,
+                ORCA_BACKGROUND_LAUNCH: '1',
+                ORCA_E2E_USER_DATA_DIR: this.userData,
+                ORCA_E2E_HOME_DIR: this.homeDir,
+                CHECK_ROOT: this.runDir,
+                CHECK_EDITOR_DIR: this.editorDir,
+                CHECK_AGY_LOG: this.agyLogPath,
+                CHECK_CODEX_LOG: this.codexLogPath,
+                CHECK_CLAUDE_LOG: this.claudeLogPath,
+                CHECK_AGY_SCENARIO: this.scenarioPath,
+                CHECK_AGY_REVOKED: this.revokedPath,
+                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+                DISABLE_AUTOUPDATER: '1',
+                DO_NOT_TRACK: '1',
+                HTTP_PROXY: `http://127.0.0.1:${SINK_PORT}`,
+                HTTPS_PROXY: `http://127.0.0.1:${SINK_PORT}`,
+                NO_PROXY: '127.0.0.1,localhost',
+                ALL_PROXY: `http://127.0.0.1:${SINK_PORT}`,
+                GIT_CONFIG_GLOBAL: this.emptyGitConfig,
+                GIT_CONFIG_NOSYSTEM: '1',
+                PATH: [BIN_DIR, ...cleanPathParts].join(';')
+              }
+              for (const k of Object.keys(env)) {
+                if (/^(AGY_|ANTHROPIC_|OPENAI_|GOOGLE_|GEMINI_|ELECTRON_RUN_AS_NODE$|ORCA_CODEX_HOME$)/i.test(k)) {
+                  delete env[k]
+                }
+              }
+              return env
+            }
+
+            proveStandinsInPath(env) {
+              const proof = {}
+              for (const name of ['agy', 'codex', 'claude', 'editor']) {
+                const r = spawnSync('where.exe', [name], { env, encoding: 'utf8', timeout: 10_000 })
+                const lines = (r.stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+                const expected = path.join(BIN_DIR, `${name}.exe`).toLowerCase()
+                if (r.status !== 0 || lines.length === 0 || lines[0].toLowerCase() !== expected) {
+                  throw new Error(`Stand-in ${name} not first in PATH: expected ${expected}, got ${JSON.stringify(lines)}`)
+                }
+                if (lines.length > 1) {
+                  throw new Error(`Multiple ${name} binaries found in PATH: ${JSON.stringify(lines)}`)
+                }
+                proof[name] = lines[0]
+              }
+              proof.versions = {
+                agy: execFileSync(path.join(BIN_DIR, 'agy.exe'), ['--version'], { env, encoding: 'utf8' }).trim(),
+                codex: execFileSync(path.join(BIN_DIR, 'codex.exe'), ['--version'], { env, encoding: 'utf8' }).trim(),
+                claude: execFileSync(path.join(BIN_DIR, 'claude.exe'), ['--version'], { env, encoding: 'utf8' }).trim()
+              }
+              return proof
+            }
+
+            listRunProcesses() {
+              const appPid = this.child?.pid || 0
+              const n1 = this.userData.replaceAll("'", "''")
+              const n2 = (this.runDir + path.sep).replaceAll("'", "''")
+              const pkgDir = path.dirname(ORCA_BIN).replaceAll("'", "''")
+              const ps = `
+          $n1 = '${n1}'
+          $n2 = '${n2}'
+          $pkgDir = '${pkgDir}'
+          $appPid = ${appPid}
+          $selfPid = ${process.pid}
+          $sinkPid = ${this.sinkProc?.pid || 0}
+          $all = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine, CreationDate
+          $byPid = @{}
+          foreach ($p in $all) { $byPid[[int]$p.ProcessId] = $p }
+          $roots = New-Object 'System.Collections.Generic.HashSet[int]'
+          if ($appPid -gt 0 -and $byPid.ContainsKey($appPid)) { [void]$roots.Add($appPid) }
+          foreach ($p in $all) {
+            $id = [int]$p.ProcessId
+            if ($id -eq $PID -or $id -eq $selfPid -or $id -eq $sinkPid) { continue }
+            $cmd = [string]$p.CommandLine
+            $exe = [string]$p.ExecutablePath
+            if ($cmd.IndexOf($n1, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                $cmd.IndexOf($n2, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                $exe.IndexOf($n2, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                ($p.Name -match '^orca-terminal-host(\\.exe)?$' -and $exe.IndexOf($pkgDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+              [void]$roots.Add($id)
+            }
+          }
+          $out = @()
+          foreach ($p in $all) {
+            $id = [int]$p.ProcessId
+            if ($id -eq $PID -or $id -eq $selfPid -or $id -eq $sinkPid) { continue }
+            $cur = $p
+            $mine = $false
+            for ($h = 0; $h -lt 16 -and $null -ne $cur; $h++) {
+              if ($roots.Contains([int]$cur.ProcessId)) { $mine = $true; break }
+              $pp = [int]$cur.ParentProcessId
+              if ($byPid.ContainsKey($pp) -and $byPid[$pp].CreationDate -le $cur.CreationDate) { $cur = $byPid[$pp] } else { $cur = $null }
+            }
+            if ($mine) {
+              $out += [PSCustomObject]@{
+                pid = $id
+                ppid = [int]$p.ParentProcessId
+                name = [string]$p.Name
+                exe = [string]$p.ExecutablePath
+                cmd = if ($p.CommandLine) { [string]$p.CommandLine } else { '' }
+              }
+            }
+          }
+          $out | ConvertTo-Json -Compress -Depth 3
+          `
+              const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+                encoding: 'utf8',
+                timeout: 20_000,
+                maxBuffer: 16 * 1024 * 1024
+              })
+              const raw = (res.stdout || '').trim()
+              if (!raw) return []
+              try {
+                const parsed = JSON.parse(raw)
+                return Array.isArray(parsed) ? parsed : [parsed]
+              } catch {
+                return []
+              }
+            }
+
+            proveTerminalHost() {
+              const hosts = this.listRunProcesses()
+                .filter((p) => /^orca-terminal-host(\.exe)?$/i.test(p.name))
+                .map((p) => ({ pid: p.pid, ppid: p.ppid, exe: p.exe, sha256: sha256File(p.exe) }))
+              const pkgDir = path.dirname(ORCA_BIN).toLowerCase()
+              const valid = hosts.filter(
+                (h) => h.exe && h.exe.toLowerCase().startsWith(pkgDir) && h.sha256 === EXPECTED_HOST_SHA
+              )
+              if (valid.length === 0) {
+                throw new Error(`Packaged orca-terminal-host.exe not proven live: expected=${EXPECTED_HOST_SHA} hosts=${JSON.stringify(hosts)}`)
+              }
+              return { expectedSha256: EXPECTED_HOST_SHA, live: valid }
+            }
+
+            async waitForCdp(timeoutMs = 50_000) {
+              const dead = Date.now() + timeoutMs
+              while (Date.now() < dead) {
+                try {
+                  const r = await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`, { signal: AbortSignal.timeout(2000) })
+                  if (r.ok) return await r.json()
+                } catch {}
+                await sleep(300)
+              }
+              throw new Error(`CDP port ${CDP_PORT} did not become ready`)
+            }
+
+            async launch(label) {
+              this.bootCount += 1
+              const appLog = path.join(this.runDir, `app-${this.bootCount}-${label}.log`)
+              const env = this.buildEnv()
+              this.launchEnv = env
+              const pathProof = this.proveStandinsInPath(env)
+              const args = [
+                `--user-data-dir=${this.userData}`,
+                `--remote-debugging-port=${CDP_PORT}`,
+                '--remote-debugging-address=127.0.0.1',
+                '--no-sandbox',
+                '--disable-gpu',
+                '--password-store=basic',
+                '--use-mock-keychain',
+                `--proxy-server=http://127.0.0.1:${SINK_PORT}`,
+                '--proxy-bypass-list=localhost;127.0.0.1'
+              ]
+              const fd = fs.openSync(appLog, 'a')
+              this.child = spawn(ORCA_BIN, args, { env, stdio: ['ignore', fd, fd] })
+              fs.closeSync(fd)
+              this.child.on('exit', (code, signal) => log(`[${this.name}:${label}] Orca exited code=${code} signal=${signal}`))
+              await this.waitForCdp(55_000)
+              this.browser = await chromium.connectOverCDP(`http://127.0.0.1:${CDP_PORT}`, { timeout: 25_000 })
+              let page = null
+              const dead = Date.now() + 45_000
+              while (Date.now() < dead && !page) {
+                for (const ctx of this.browser.contexts()) {
+                  for (const p of ctx.pages()) {
+                    try {
+                      if (await p.evaluate(() => Boolean(window.api?.runtime?.call && window.api?.pty && window.api?.repos))) {
+                        page = p
+                        break
+                      }
+                    } catch {}
+                  }
+                  if (page) break
+                }
+                if (!page) await sleep(300)
+              }
+              if (!page) throw new Error('Renderer page not ready')
+              this.page = page
+              await this.page.setViewportSize({ width: 1320, height: 840 })
+              this.cdp = await this.page.context().newCDPSession(this.page)
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
+              await sleep(1800)
+              await this.dismissPopups()
+              await this.installToastRecorder()
+              return { pathProof }
+            }
+
+            async dismissPopups() {
+              for (let round = 0; round < 5; round++) {
+                const n = await this.page
+                  .evaluate(() => {
+                    let count = 0
+                    for (const b of document.querySelectorAll('button')) {
+                      const t = (b.textContent || '').trim()
+                      const r = b.getBoundingClientRect()
+                      if (r.width <= 0 || r.height <= 0) continue
+                      if (/^(Keep Minimal|Stay in terminal|Got it|Dismiss|Skip|Not now|Later|No thanks|Skip tour)$/i.test(t)) {
+                        b.click()
+                        count++
+                      }
+                    }
+                    return count
+                  })
+                  .catch(() => 0)
+                if (n === 0) break
+                await sleep(250)
+              }
+            }
+
+            async installToastRecorder() {
+              await this.page.evaluate(() => {
+                if (window.__chkToastObs) {
+                  try { window.__chkToastObs.disconnect() } catch {}
+                }
+                window.__chkToastSeen = new WeakSet()
+                window.__chkToasts = []
+                const record = () => {
+                  for (const el of document.querySelectorAll('[data-sonner-toast]')) {
+                    const text = (el.textContent || '').replace(/\s+/g, ' ').trim()
+                    if (!text || window.__chkToastSeen.has(el)) continue
+                    window.__chkToastSeen.add(el)
+                    window.__chkToasts.push({ at: Date.now(), text })
+                  }
+                }
+                record()
+                const obs = new MutationObserver(record)
+                obs.observe(document.body, { childList: true, subtree: true, characterData: true })
+                window.__chkToastObs = obs
+              })
+            }
+
+            async clearToasts() {
+              await this.page.evaluate(() => {
+                for (const b of document.querySelectorAll('[data-sonner-toast] button[aria-label*="Close" i], [data-sonner-toast] [data-close-button]')) {
+                  b.click()
+                }
+                window.__chkToasts = []
+              }).catch(() => {})
+              await sleep(300)
+              await this.installToastRecorder()
+            }
+
+            async getToasts() {
+              return await this.page.evaluate(() => (window.__chkToasts || []).map((t) => t.text)).catch(() => [])
+            }
+
+            async rpc(method, params = {}) {
+              const resp = await this.page.evaluate((a) => window.api.runtime.call(a), { method, params })
+              if (!resp || resp.ok === false) throw new Error(`RPC ${method} failed: ${JSON.stringify(resp)}`)
+              return resp.result ?? resp.data ?? resp
+            }
+
+            async getPtys() {
+              return await this.page.evaluate(() => window.api.pty.listSessions())
+            }
+
+            async getScreenText(ptyId) {
+              return await this.page.evaluate(async (id) => {
+                try {
+                  const s = await window.api.pty.getMainBufferSnapshot(id)
+                  const raw =
+                    typeof s === 'string'
+                      ? s
+                      : [s?.data, s?.frameRestoreAnsi, s?.scrollbackAnsi, s?.snapshotAnsi, s?.text]
+                          .filter((v) => typeof v === 'string' && v.length > 0)
+                          .join('\n')
+                  return raw
+                    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+                    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+                    .replace(/\x1b[@-Z\\-_]/g, '')
+                } catch {
+                  return ''
+                }
+              }, ptyId)
+            }
+
+            async waitScreen(ptyId, regex, timeoutMs = 25_000) {
+              const dead = Date.now() + timeoutMs
+              let last = ''
+              while (Date.now() < dead) {
+                last = await this.getScreenText(ptyId)
+                if (regex.test(last)) return { matched: true, text: last }
+                await sleep(250)
+              }
+              return { matched: false, text: last }
+            }
+
+            async writePty(ptyId, text, pressEnter = true) {
+              await this.page.evaluate(({ id, t }) => window.api.pty.write(id, t, 'driving'), { id: ptyId, t: text })
+              if (pressEnter) {
+                await sleep(180)
+                await this.page.evaluate((id) => window.api.pty.write(id, '\r', 'driving'), ptyId)
+              }
+            }
+
+            async launchTerminalAgent(agent) {
+              const res = await this.rpc('agent.launch', {
+                agent,
+                surface: 'terminal',
+                target: { kind: 'existing', worktree: 'path:' + this.repoDir },
+                presentation: 'focused'
+              })
+              const paneKey = res?.outcome?.paneKey ?? res?.paneKey
+              if (!paneKey) throw new Error(`agent.launch(${agent}) returned no paneKey: ${JSON.stringify(res)}`)
+              let ptyId = null
+              const dead = Date.now() + 25_000
+              while (Date.now() < dead && !ptyId) {
+                const p = (await this.getPtys()).find((x) => x.paneKey === paneKey)
+                if (p) ptyId = p.id
+                else await sleep(250)
+              }
+              if (!ptyId) throw new Error(`No PTY found for paneKey=${paneKey}`)
+              let terminalId = res?.outcome?.terminal ?? res?.terminal ?? null
+              if (!terminalId) {
+                const listed = await this.rpc('terminal.list', {}).catch(() => null)
+                const match = (listed?.terminals || []).find((t) => t.paneKey === paneKey || t.ptyId === ptyId)
+                terminalId = match?.id ?? match?.terminal ?? ptyId
+              }
+              return { paneKey, ptyId, terminalId }
+            }
+
+            async waitLogEvent(logPath, predicate, timeoutMs = 30_000, fromIdx = 0) {
+              const dead = Date.now() + timeoutMs
+              while (Date.now() < dead) {
+                const evs = readJsonl(logPath)
+                for (let i = fromIdx; i < evs.length; i++) {
+                  if (predicate(evs[i])) return { hit: evs[i], index: i, events: evs }
+                }
+                await sleep(200)
+              }
+              return { hit: null, index: -1, events: readJsonl(logPath) }
+            }
+
+            async seedAgyAccounts(subs = ['a', 'b', 'c'], names = { a: 'Account A', b: 'Account B', c: 'Account C' }) {
+              const ids = {}
+              let gen = 1
+              for (const sub of subs) {
+                writeCredMan(sub, gen++)
+                const state = await this.rpc('accounts.antigravityAddCurrent', { runtime: 'host' })
+                const found = (state.accounts || []).find((a) => a.subject === sub)
+                if (!found) throw new Error(`Failed to seed Antigravity account ${sub}: ${JSON.stringify(state)}`)
+                ids[sub] = found.id
+                if (names[sub]) {
+                  await this.rpc('accounts.antigravityRename', {
+                    target: { runtime: 'host' },
+                    accountId: found.id,
+                    displayName: names[sub]
+                  })
+                }
+              }
+              await this.rpc('accounts.antigravityReorder', {
+                target: { runtime: 'host' },
+                accountIds: subs.map((s) => ids[s])
+              })
+              // Refresh usage on each account so Orca caches remaining capacity
+              for (const sub of [...subs].reverse()) {
+                const fromIdx = readJsonl(this.agyLogPath).length
+                await this.rpc('accounts.antigravitySelect', {
+                  target: { runtime: 'host' },
+                  accountId: ids[sub],
+                  runningSessions: 'keep'
+                })
+                await sleep(250)
+                await this.rpc('accounts.list', { refreshProvider: 'antigravity' })
+                await this.waitLogEvent(this.agyLogPath, (e) => e.account === sub && e.event === 'usage', 12_000, fromIdx)
+                await sleep(200)
+              }
+              await this.rpc('accounts.antigravitySelect', {
+                target: { runtime: 'host' },
+                accountId: ids[subs[0]],
+                runningSessions: 'keep'
+              })
+              await sleep(400)
+              return ids
+            }
+
+            async clickAccountInUsageMenu(providerLabel, accountLabel) {
+              await this.dismissPopups()
+              const usageBtn = this.page.locator('button[aria-label="Usage"]:visible').first()
+              await usageBtn.waitFor({ state: 'visible', timeout: 15_000 })
+              await usageBtn.click({ force: true, timeout: 5_000 })
+              await sleep(600)
+              const row = this.page.locator('[role="menu"]:visible').getByText(providerLabel, { exact: true }).first()
+              await row.waitFor({ state: 'visible', timeout: 8_000 })
+              await row.hover({ timeout: 5_000 })
+              await sleep(700)
+              await row.click({ timeout: 4_000 }).catch(() => {})
+              await sleep(700)
+              const item = this.page.locator('[role="menu"]:visible').getByText(accountLabel, { exact: false }).first()
+              await item.waitFor({ state: 'visible', timeout: 8_000 })
+              await item.click({ force: true, timeout: 5_000 })
+              await sleep(500)
+            }
+
+            async snap(fileName, clip = null) {
+              const outPath = path.join(OUT_DIR, fileName)
+              const opts = clip ? { format: 'png', clip, fromSurface: true } : { format: 'png' }
+              const { data } = await this.cdp.send('Page.captureScreenshot', opts)
+              fs.writeFileSync(outPath, Buffer.from(data, 'base64'))
+              log(`Saved screenshot ${fileName}`)
+              return outPath
+            }
+
+            async closeGracefully() {
+              let exitCode = null
+              if (this.child && this.child.exitCode === null) {
+                const exitPromise = new Promise((resolve) => this.child.once('exit', (code) => resolve(code)))
+                try { await this.cdp?.send('Browser.close') } catch {}
+                try { await this.browser?.close() } catch {}
+                exitCode = await Promise.race([exitPromise, sleep(20_000).then(() => 'timeout')])
+                if (exitCode === 'timeout') {
+                  try { this.child.kill() } catch {}
+                  await sleep(1500)
+                }
+              }
+              // Stop any remaining orca-terminal-host.exe belonging to this run by exact PID for a true cold restart
+              const leftovers = this.listRunProcesses()
+              for (const p of leftovers) {
+                try {
+                  spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Stop-Process -Id ${p.pid} -Force -ErrorAction SilentlyContinue`], { timeout: 8_000 })
+                } catch {}
+              }
+              this.child = null
+              this.browser = null
+              this.page = null
+              this.cdp = null
+              await sleep(800)
+              return { exitCode, cleanedPids: leftovers.map((p) => `${p.pid}:${p.name}`) }
+            }
+
+            async stopServers() {
+              try { this.sinkProc?.kill() } catch {}
+              this.sinkProc = null
+              await sleep(300)
+            }
+
+            saveArtifacts(tag) {
+              for (const [src, dst] of [
+                [this.agyLogPath, `${tag}-agy.jsonl`],
+                [this.codexLogPath, `${tag}-codex.jsonl`],
+                [this.claudeLogPath, `${tag}-claude.jsonl`],
+                [this.sinkLogPath, `${tag}-sink.log`]
+              ]) {
+                if (fs.existsSync(src)) {
+                  try { fs.copyFileSync(src, path.join(OUT_DIR, dst)) } catch {}
+                }
+              }
+            }
+
+            checkSinkClean() {
+              if (!fs.existsSync(this.sinkLogPath)) return { lines: 0, external: [] }
+              const lines = fs.readFileSync(this.sinkLogPath, 'utf8').split(/\r?\n/).filter(Boolean)
+              const external = lines.filter((l) => !/LISTENING/.test(l))
+              return { lines: lines.length, external }
+            }
+          }
+
+          function writeResult(caseId, obj) {
+            fs.writeFileSync(path.join(OUT_DIR, `results-${caseId}.json`), JSON.stringify(obj, null, 2))
+          }
+
+          // ============================================================
+          // CASE K1: agy quit in a terminal -> shell, then editor with
+          // unsaved text in front. Switch by hand & automatic switch
+          // after a limit elsewhere: program and text stay, warning shown.
+          // ============================================================
+          async function runK1() {
+            log('=== Running K1 ===')
+            const credBefore = clearCredMan()
+            const env = new CaseEnv('k1')
+            const result = { case: 'K1', credBefore, pass: false }
+            try {
+              env.prepare(['--agy-policy', 'ask', '--surface', 'terminal'])
+              const fixedEnd = Date.now() + 4 * 3600 * 1000
+              env.writeScenario({
+                caseName: 'k1',
+                accounts: {
+                  a: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd, tuiQuotaTrigger: 'TRIGGER_LIMIT_A' },
+                  b: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
+                  c: { gemini5hRemaining: 0.0, geminiWeeklyRemaining: 0.0, quotaResetAtMs: fixedEnd, tuiAlwaysQuotaLimit: true }
+                }
+              })
+              const { pathProof } = await env.launch('k1')
+              result.pathProof = pathProof
+              const ids = await env.seedAgyAccounts(['a', 'b', 'c'])
+              result.ids = ids
+
+              // Launch 3 agy terminals on A
+              const tShell = await env.launchTerminalAgent('antigravity')
+              const evShell = await env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/start' && e.paneKey === tShell.paneKey && e.account === 'a', 25_000)
+              if (!evShell.hit) throw new Error('tShell did not start agy on A')
+
+              const tEditor = await env.launchTerminalAgent('antigravity')
+              const evEditor = await env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/start' && e.paneKey === tEditor.paneKey && e.account === 'a', 25_000)
+              if (!evEditor.hit) throw new Error('tEditor did not start agy on A')
+
+              const tLive = await env.launchTerminalAgent('antigravity')
+              const evLive = await env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/start' && e.paneKey === tLive.paneKey && e.account === 'a', 25_000)
+              if (!evLive.hit) throw new Error('tLive did not start agy on A')
+
+              result.terminalHost = env.proveTerminalHost()
+              await env.writePty(tLive.ptyId, 'K1_SEED_LIVE', true)
+              await env.waitScreen(tLive.ptyId, /TUI_REPLY account=a.*K1_SEED_LIVE/, 15_000)
+
+              // --- K1a: Switch by hand (Ask dialog opens while all 3 are live) ---
+              await env.clickAccountInUsageMenu('Antigravity', 'Account B')
+              const restartBtn = env.page.locator('[role="dialog"] button, [data-sonner-toast] button').filter({ hasText: /^Restart/i }).first()
+              await restartBtn.waitFor({ state: 'visible', timeout: 15_000 })
+              const dialogText = await env.page.locator('[role="dialog"]').last().innerText().catch(() => '')
+
+              // Before clicking Restart: quit agy in tShell -> type unsent command; quit agy in tEditor -> launch editor.exe with unsaved text
+              await env.writePty(tShell.ptyId, 'QA_EXIT', true)
+              await env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/exit_cmd' && e.paneKey === tShell.paneKey, 15_000)
+              await sleep(1500)
+              await env.writePty(tShell.ptyId, 'echo UNSAVED_SHELL_TEXT', false)
+              await sleep(400)
+
+              await env.writePty(tEditor.ptyId, 'QA_EXIT', true)
+              await env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/exit_cmd' && e.paneKey === tEditor.paneKey, 15_000)
+              await sleep(1500)
+              await env.writePty(tEditor.ptyId, 'editor.exe k1_draft', true)
+              const edReady = await env.waitScreen(tEditor.ptyId, /EDITOR_READY k1_draft/, 15_000)
+              if (!edReady.matched) throw new Error(`editor.exe did not become ready: ${edReady.text.slice(-200)}`)
+              const editorPid = Number(fs.readFileSync(path.join(env.editorDir, 'k1_draft.pid'), 'utf8').trim())
+              await env.writePty(tEditor.ptyId, 'UNSAVED_DRAFT_42', false)
+              await sleep(600)
+              const keysBefore = fs.readFileSync(path.join(env.editorDir, 'k1_draft.keys'), 'utf8')
+
+              await env.clearToasts()
+              const liveIdxBefore = readJsonl(env.agyLogPath).length
+              await restartBtn.click({ force: true })
+              await sleep(2500)
+
+              // Wait for tLive to restart on B in same conversation
+              const liveB = await env.waitLogEvent(
+                env.agyLogPath,
+                (e) => e.event === 'tui/start' && e.paneKey === tLive.paneKey && e.account === 'b',
+                25_000,
+                liveIdxBefore
+              )
+              await sleep(1500)
+              const ptysAfterManual = await env.getPtys()
+              const shellPtyAfter = ptysAfterManual.find((p) => p.paneKey === tShell.paneKey)
+              const editorPtyAfter = ptysAfterManual.find((p) => p.paneKey === tEditor.paneKey)
+              const livePtyAfter = ptysAfterManual.find((p) => p.paneKey === tLive.paneKey)
+              const manualToasts = await env.getToasts()
+
+              // Prove editor still receives live keystrokes and shell still holds unsaved text
+              const editorAliveAfterManual = isPidAlive(editorPid)
+              await env.writePty(tEditor.ptyId, 'Z', false)
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
+              await sleep(500)
+              const keysAfterManual = fs.readFileSync(path.join(env.editorDir, 'k1_draft.keys'), 'utf8')
+              const shellScreenAfterManual = await env.getScreenText(tShell.ptyId)
+
+              // Probe tLive on B
+              if (livePtyAfter) {
+                await env.writePty(livePtyAfter.id, 'K1_AFTER_MANUAL', true)
+                await env.waitScreen(livePtyAfter.id, /TUI_REPLY account=b.*K1_AFTER_MANUAL/, 15_000)
+              }
+
+              await env.snap('k1-manual-held.png')
+
+              const manualPass =
+                Boolean(shellPtyAfter && shellPtyAfter.id === tShell.ptyId) &&
+                shellScreenAfterManual.includes('UNSAVED_SHELL_TEXT') &&
+                Boolean(editorPtyAfter && editorPtyAfter.id === tEditor.ptyId) &&
+                editorAliveAfterManual &&
+                keysAfterManual.includes('UNSAVED_DRAFT_42') &&
+                keysAfterManual.endsWith('Z') &&
+                Boolean(liveB.hit && liveB.hit.convId === evLive.hit.convId && liveB.hit.resumed === true) &&
+                manualToasts.some((t) => /couldn't check|stay on the previous account|restart them/i.test(t))
+
+              result.manual = {
+                pass: manualPass,
+                dialogText: dialogText.slice(0, 220),
+                shellSamePty: shellPtyAfter?.id === tShell.ptyId,
+                shellTextKept: shellScreenAfterManual.includes('UNSAVED_SHELL_TEXT'),
+                editorSamePty: editorPtyAfter?.id === tEditor.ptyId,
+                editorPid,
+                editorAlive: editorAliveAfterManual,
+                keysBefore,
+                keysAfterManual,
+                liveMovedToB: Boolean(liveB.hit),
+                liveSameConv: liveB.hit?.convId === evLive.hit.convId,
+                toasts: manualToasts
+              }
+
+              // --- K1b: Automatic switch after a limit elsewhere ---
+              // Switch back to A (keep running), launch a live agy terminal on A that will hit TRIGGER_LIMIT_A
+              await env.rpc('settings.update', {
+                automaticAccountSwitching: true,
+                antigravityAccountSwitchRunningSessions: 'restart'
+              })
+              await env.rpc('accounts.antigravitySelect', {
+                target: { runtime: 'host' },
+                accountId: ids.a,
+                runningSessions: 'keep'
+              })
+              await sleep(600)
+              const tLimit = await env.launchTerminalAgent('antigravity')
+              const evLimit = await env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/start' && e.paneKey === tLimit.paneKey && e.account === 'a', 25_000)
+              if (!evLimit.hit) throw new Error('tLimit did not start agy on A')
+
+              // Also launch a 4th terminal that will quit AFTER limit triggers or stay as shell/editor check
+              await env.clearToasts()
+              const autoIdxBefore = readJsonl(env.agyLogPath).length
+              await env.writePty(tLimit.ptyId, 'TRIGGER_LIMIT_A', true)
+              const refA = await env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/quota_refusal' && e.account === 'a' && e.paneKey === tLimit.paneKey, 20_000, autoIdxBefore)
+              const contB = await env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/prompt' && e.account === 'b' && e.paneKey === tLimit.paneKey, 35_000, autoIdxBefore)
+              await sleep(2000)
+
+              const ptysAfterAuto = await env.getPtys()
+              const shellPtyAuto = ptysAfterAuto.find((p) => p.paneKey === tShell.paneKey)
+              const editorPtyAuto = ptysAfterAuto.find((p) => p.paneKey === tEditor.paneKey)
+              const editorAliveAfterAuto = isPidAlive(editorPid)
+              await env.writePty(tEditor.ptyId, 'Y', false)
+              await sleep(500)
+              const keysAfterAuto = fs.readFileSync(path.join(env.editorDir, 'k1_draft.keys'), 'utf8')
+              const shellScreenAfterAuto = await env.getScreenText(tShell.ptyId)
+              const autoToasts = await env.getToasts()
+
+              const autoPass =
+                Boolean(refA.hit && contB.hit && contB.hit.convId === evLimit.hit.convId) &&
+                Boolean(shellPtyAuto && shellPtyAuto.id === tShell.ptyId) &&
+                shellScreenAfterAuto.includes('UNSAVED_SHELL_TEXT') &&
+                Boolean(editorPtyAuto && editorPtyAuto.id === tEditor.ptyId) &&
+                editorAliveAfterAuto &&
+                keysAfterAuto.includes('UNSAVED_DRAFT_42') &&
+                keysAfterAuto.endsWith('Y')
+
+              result.automatic = {
+                pass: autoPass,
+                refA: Boolean(refA.hit),
+                contB: Boolean(contB.hit),
+                limitSameConv: contB.hit?.convId === evLimit.hit.convId,
+                shellSamePty: shellPtyAuto?.id === tShell.ptyId,
+                shellTextKept: shellScreenAfterAuto.includes('UNSAVED_SHELL_TEXT'),
+                editorSamePty: editorPtyAuto?.id === tEditor.ptyId,
+                editorAlive: editorAliveAfterAuto,
+                keysAfterAuto,
+                toasts: autoToasts
+              }
+
+              result.pass = manualPass && autoPass
+            } catch (err) {
+              result.error = String(err.stack || err)
+              log(`K1 error: ${result.error}`)
+            } finally {
+              result.stop = await env.closeGracefully()
+              await env.stopServers()
+              result.sink = env.checkSinkClean()
+              env.saveArtifacts('k1')
+              result.credAfter = clearCredMan()
+              writeResult('k1', result)
+            }
+            return result
+          }
+
+          // ============================================================
+          // CASE K2: agy at a limit goes on once on B in the same
+          // conversation: terminal 5 times, orchestration worker 5 times.
+          // ============================================================
+          async function runK2One(kind, round) {
+            const label = `k2-${kind}-${round}`
+            log(`=== Running ${label} ===`)
+            clearCredMan()
+            const env = new CaseEnv(label)
+            const out = { kind, round, pass: false }
+            try {
+              env.prepare(['--agy-policy', 'restart', '--surface', 'terminal'])
+              const fixedEnd = Date.now() + 4 * 3600 * 1000
+              env.writeScenario({
+                caseName: label,
+                accounts: {
+                  a: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd, tuiQuotaTrigger: 'TRIGGER_LIMIT_A', quotaTrigger: 'TRIGGER_LIMIT_A' },
+                  b: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
+                  c: { gemini5hRemaining: 0.0, geminiWeeklyRemaining: 0.0, quotaResetAtMs: fixedEnd, tuiAlwaysQuotaLimit: true, alwaysQuotaLimit: true }
+                }
+              })
+              const { pathProof } = await env.launch(label)
+              if (round === 1) out.pathProof = pathProof
+              const ids = await env.seedAgyAccounts(['a', 'b', 'c'])
+
+              let targetPaneKey = null
+              let targetPtyId = null
+              let origConvId = null
+
+              if (kind === 'terminal') {
+                const term = await env.launchTerminalAgent('antigravity')
+                targetPaneKey = term.paneKey
+                targetPtyId = term.ptyId
+                const startA = await env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/start' && e.paneKey === targetPaneKey && e.account === 'a', 25_000)
+                if (!startA.hit) throw new Error('terminal did not start agy on A')
+                origConvId = startA.hit.convId
+                await env.writePty(targetPtyId, `SEED_TERM_${round}`, true)
+                await env.waitScreen(targetPtyId, new RegExp(`TUI_REPLY account=a.*SEED_TERM_${round}`), 15_000)
+              } else {
+                // Orchestration terminal worker via orchestration.runCreate + orchestration.workerStart
+                const coord = await env.launchTerminalAgent('codex')
+                await sleep(800)
+                const coordHandle = coord.terminalId
+                const runRes = await env.rpc('orchestration.runCreate', {
+                  objective: `Worker limit check round ${round}`,
+                  from: coordHandle
+                })
+                const runId = runRes?.run?.id || runRes?.id
+                if (!runId) throw new Error(`runCreate failed: ${JSON.stringify(runRes)}`)
+                const preIdx = readJsonl(env.agyLogPath).length
+                const wsRes = await env.rpc('orchestration.workerStart', {
+                  run: runId,
+                  from: coordHandle,
+                  agent: 'antigravity',
+                  worktree: 'path:' + env.repoDir,
+                  spec: `Worker check round ${round}`
+                })
+                out.workerStart = { state: wsRes?.state, mode: wsRes?.mode?.mode, dispatchId: wsRes?.dispatchId }
+                const startA = await env.waitLogEvent(
+                  env.agyLogPath,
+                  (e) => e.event === 'tui/start' && e.account === 'a',
+                  30_000,
+                  preIdx
+                )
+                if (!startA.hit) throw new Error(`worker did not start agy on A: ${JSON.stringify(wsRes)}`)
+                targetPaneKey = startA.hit.paneKey
+                origConvId = startA.hit.convId
+                const pty = (await env.getPtys()).find((p) => p.paneKey === targetPaneKey)
+                if (!pty) throw new Error(`worker PTY not found for paneKey=${targetPaneKey}`)
+                targetPtyId = pty.id
+                // Wait for initial worker prompt reply to finish before triggering limit
+                await sleep(1500)
+              }
+
+              if (round === 1) out.terminalHost = env.proveTerminalHost()
+
+              const preLimitIdx = readJsonl(env.agyLogPath).length
+              await env.writePty(targetPtyId, 'TRIGGER_LIMIT_A', true)
+              const refA = await env.waitLogEvent(
+                env.agyLogPath,
+                (e) => e.event === 'tui/quota_refusal' && e.account === 'a' && e.convId === origConvId,
+                25_000,
+                preLimitIdx
+              )
+              const startB = await env.waitLogEvent(
+                env.agyLogPath,
+                (e) => e.event === 'tui/start' && e.account === 'b' && e.paneKey === targetPaneKey,
+                35_000,
+                preLimitIdx
+              )
+              const promptB = await env.waitLogEvent(
+                env.agyLogPath,
+                (e) => e.event === 'tui/prompt' && e.account === 'b' && e.paneKey === targetPaneKey,
+                35_000,
+                preLimitIdx
+              )
+              // Wait extra 3.5s to ensure NO duplicate continuation happens
+              await sleep(3500)
+              const allAfter = readJsonl(env.agyLogPath).slice(preLimitIdx)
+              const bPrompts = allAfter.filter((e) => e.event === 'tui/prompt' && e.account === 'b' && e.paneKey === targetPaneKey)
+              const listAfter = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+              const idToSub = Object.fromEntries(Object.entries(ids).map(([k, v]) => [v, k]))
+              const selectedAfter = idToSub[listAfter.selectedAccountId] || listAfter.selectedAccountId
+              const activeAfter = idToSub[listAfter.activeAccountId] || listAfter.activeAccountId
+
+              out.origConvId = origConvId
+              out.refA = Boolean(refA.hit)
+              out.startB = startB.hit ? { convId: startB.hit.convId, resumed: startB.hit.resumed } : null
+              out.bPromptCount = bPrompts.length
+              out.bPromptText = bPrompts[0]?.text || null
+              out.selectedAfter = selectedAfter
+              out.activeAfter = activeAfter
+              out.pass =
+                Boolean(refA.hit) &&
+                Boolean(startB.hit && startB.hit.convId === origConvId && startB.hit.resumed === true) &&
+                bPrompts.length === 1 &&
+                bPrompts[0].convId === origConvId &&
+                selectedAfter === 'b' &&
+                activeAfter === 'b'
+            } catch (err) {
+              out.error = String(err.stack || err)
+              log(`${label} error: ${out.error}`)
+            } finally {
+              out.stop = await env.closeGracefully()
+              await env.stopServers()
+              out.sink = env.checkSinkClean()
+              env.saveArtifacts(label)
+              clearCredMan()
+            }
+            return out
+          }
+
+          async function runK2() {
+            const credBefore = clearCredMan()
+            const terminals = []
+            const workers = []
+            for (let r = 1; r <= 5; r += 1) terminals.push(await runK2One('terminal', r))
+            for (let r = 1; r <= 5; r += 1) workers.push(await runK2One('worker', r))
+            const credAfter = clearCredMan()
+            const result = {
+              case: 'K2',
+              credBefore,
+              credAfter,
+              terminalPassCount: terminals.filter((x) => x.pass).length,
+              workerPassCount: workers.filter((x) => x.pass).length,
+              pass: terminals.every((x) => x.pass) && workers.every((x) => x.pass),
+              terminals,
+              workers
+            }
+            writeResult('k2', result)
+            return result
+          }
+
+          // ============================================================
+          // CASE K3: Codex and Claude: Restart after a switch by hand
+          // brings the same conversation back on the new account;
+          // with a shell in front nothing is ended.
+          // ============================================================
+          async function runK3() {
+            log('=== Running K3 ===')
+            const credBefore = clearCredMan()
+            const env = new CaseEnv('k3')
+            const result = { case: 'K3', credBefore, pass: false }
+            try {
+              env.prepare(['--auto-switch-off', '--claude-policy', 'ask', '--surface', 'terminal'])
+              const { pathProof } = await env.launch('k3')
+              result.pathProof = pathProof
+
+              // --- K3a: Codex ---
+              const cLive = await env.launchTerminalAgent('codex')
+              const evCLiveA = await env.waitLogEvent(env.codexLogPath, (e) => e.event === 'codex/start' && e.paneKey === cLive.paneKey && e.account === 'acct_fake_a', 25_000)
+              if (!evCLiveA.hit) throw new Error('cLive did not start codex on acct_fake_a')
+              await env.writePty(cLive.ptyId, 'K3_CODEX_ALPHA', true)
+              await env.waitScreen(cLive.ptyId, /CODEX_REPLY account=acct_fake_a.*K3_CODEX_ALPHA/, 15_000)
+
+              const cShell = await env.launchTerminalAgent('codex')
+              const evCShellA = await env.waitLogEvent(env.codexLogPath, (e) => e.event === 'codex/start' && e.paneKey === cShell.paneKey && e.account === 'acct_fake_a', 25_000)
+              if (!evCShellA.hit) throw new Error('cShell did not start codex on acct_fake_a')
+              await env.writePty(cShell.ptyId, 'K3_CODEX_SHELL_SEED', true)
+              await env.waitScreen(cShell.ptyId, /CODEX_REPLY account=acct_fake_a.*K3_CODEX_SHELL_SEED/, 15_000)
+
+              result.terminalHost = env.proveTerminalHost()
+
+              // Exit Codex in cShell so a shell is in front
+              await env.writePty(cShell.ptyId, 'QA_EXIT', true)
+              await env.waitLogEvent(env.codexLogPath, (e) => e.event === 'codex/exit_cmd' && e.paneKey === cShell.paneKey, 15_000)
+              await sleep(1500)
+              await env.writePty(cShell.ptyId, 'echo CODEX_SHELL_SAFE', false)
+              await sleep(500)
+
+              // Switch Codex by hand to fake-acct-b
+              const codexIdxBefore = readJsonl(env.codexLogPath).length
+              await env.page.evaluate(() => window.api.codexAccounts.select({ accountId: 'fake-acct-b', runtime: 'host' }))
+              const codexRestartBtn = env.page.locator('[role="dialog"] button, [data-sonner-toast] button').filter({ hasText: /^Restart/i }).first()
+              await codexRestartBtn.waitFor({ state: 'visible', timeout: 15_000 })
+              await codexRestartBtn.click({ force: true })
+
+              const evCLiveB = await env.waitLogEvent(
+                env.codexLogPath,
+                (e) => e.event === 'codex/start' && e.paneKey === cLive.paneKey && e.account === 'acct_fake_b',
+                25_000,
+                codexIdxBefore
+              )
+              await sleep(1000)
+              const ptysAfterCodex = await env.getPtys()
+              const cLivePtyAfter = ptysAfterCodex.find((p) => p.paneKey === cLive.paneKey)
+              const cShellPtyAfter = ptysAfterCodex.find((p) => p.paneKey === cShell.paneKey)
+              let codexBravoReply = false
+              if (cLivePtyAfter) {
+                await env.writePty(cLivePtyAfter.id, 'K3_CODEX_BRAVO', true)
+                codexBravoReply = (await env.waitScreen(cLivePtyAfter.id, /CODEX_REPLY account=acct_fake_b.*K3_CODEX_BRAVO/, 15_000)).matched
+              }
+              const cShellScreen = await env.getScreenText(cShell.ptyId)
+
+              const codexPass =
+                Boolean(evCLiveB.hit && evCLiveB.hit.resumed === true && evCLiveB.hit.sessionId === evCLiveA.hit.sessionId) &&
+                codexBravoReply &&
+                Boolean(cShellPtyAfter && cShellPtyAfter.id === cShell.ptyId) &&
+                cShellScreen.includes('CODEX_SHELL_SAFE')
+
+              result.codex = {
+                pass: codexPass,
+                origSessionId: evCLiveA.hit.sessionId,
+                resumedSessionId: evCLiveB.hit?.sessionId || null,
+                resumed: Boolean(evCLiveB.hit?.resumed),
+                newAccount: evCLiveB.hit?.account || null,
+                bravoReply: codexBravoReply,
+                shellSamePty: cShellPtyAfter?.id === cShell.ptyId,
+                shellTextKept: cShellScreen.includes('CODEX_SHELL_SAFE')
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
+              }
+
+              // --- K3b: Claude ---
+              const clLive = await env.launchTerminalAgent('claude')
+              const evClLiveA = await env.waitLogEvent(env.claudeLogPath, (e) => e.event === 'claude/start' && e.paneKey === clLive.paneKey && e.account === 'claude-a@example.invalid', 25_000)
+              if (!evClLiveA.hit) throw new Error('clLive did not start claude on claude-a@example.invalid')
+              await env.writePty(clLive.ptyId, 'K3_CLAUDE_ALPHA', true)
+              await env.waitScreen(clLive.ptyId, /CLAUDE_REPLY account=claude-a@example\.invalid.*K3_CLAUDE_ALPHA/, 15_000)
+
+              const clShell = await env.launchTerminalAgent('claude')
+              const evClShellA = await env.waitLogEvent(env.claudeLogPath, (e) => e.event === 'claude/start' && e.paneKey === clShell.paneKey && e.account === 'claude-a@example.invalid', 25_000)
+              if (!evClShellA.hit) throw new Error('clShell did not start claude on claude-a@example.invalid')
+              await env.writePty(clShell.ptyId, 'K3_CLAUDE_SHELL_SEED', true)
+              await env.waitScreen(clShell.ptyId, /CLAUDE_REPLY account=claude-a@example\.invalid.*K3_CLAUDE_SHELL_SEED/, 15_000)
+
+              // Switch Claude by hand via Usage menu -> Claude -> Claude Account B
+              await env.clearToasts()
+              await env.clickAccountInUsageMenu('Claude', 'Claude Account B')
+              const claudeRestartBtn = env.page.locator('[role="dialog"] button, [data-sonner-toast] button').filter({ hasText: /^Restart/i }).first()
+              await claudeRestartBtn.waitFor({ state: 'visible', timeout: 15_000 })
+
+              // Quit Claude in clShell so a shell is in front before clicking Restart
+              await env.writePty(clShell.ptyId, 'QA_EXIT', true)
+              await env.waitLogEvent(env.claudeLogPath, (e) => e.event === 'claude/exit_cmd' && e.paneKey === clShell.paneKey, 15_000)
+              await sleep(1500)
+              await env.writePty(clShell.ptyId, 'echo CLAUDE_SHELL_SAFE', false)
+              await sleep(500)
+
+              const claudeIdxBefore = readJsonl(env.claudeLogPath).length
+              await claudeRestartBtn.click({ force: true })
+
+              const evClLiveB = await env.waitLogEvent(
+                env.claudeLogPath,
+                (e) => e.event === 'claude/start' && e.paneKey === clLive.paneKey && e.account === 'claude-b@example.invalid',
+                25_000,
+                claudeIdxBefore
+              )
+              await sleep(1500)
+              const ptysAfterClaude = await env.getPtys()
+              const clLivePtyAfter = ptysAfterClaude.find((p) => p.paneKey === clLive.paneKey)
+              const clShellPtyAfter = ptysAfterClaude.find((p) => p.paneKey === clShell.paneKey)
+              let claudeBravoReply = false
+              if (clLivePtyAfter) {
+                await env.writePty(clLivePtyAfter.id, 'K3_CLAUDE_BRAVO', true)
+                claudeBravoReply = (await env.waitScreen(clLivePtyAfter.id, /CLAUDE_REPLY account=claude-b@example\.invalid.*K3_CLAUDE_BRAVO/, 15_000)).matched
+              }
+              const clShellScreen = await env.getScreenText(clShell.ptyId)
+              const claudeToasts = await env.getToasts()
+
+              const claudePass =
+                Boolean(evClLiveB.hit && evClLiveB.hit.resumed === true && evClLiveB.hit.sessionId === evClLiveA.hit.sessionId) &&
+                claudeBravoReply &&
+                Boolean(clShellPtyAfter && clShellPtyAfter.id === clShell.ptyId) &&
+                clShellScreen.includes('CLAUDE_SHELL_SAFE')
+
+              result.claude = {
+                pass: claudePass,
+                origSessionId: evClLiveA.hit.sessionId,
+                resumedSessionId: evClLiveB.hit?.sessionId || null,
+                resumed: Boolean(evClLiveB.hit?.resumed),
+                newAccount: evClLiveB.hit?.account || null,
+                bravoReply: claudeBravoReply,
+                shellSamePty: clShellPtyAfter?.id === clShell.ptyId,
+                shellTextKept: clShellScreen.includes('CLAUDE_SHELL_SAFE'),
+                toasts: claudeToasts
+              }
+
+              result.pass = codexPass && claudePass
+            } catch (err) {
+              result.error = String(err.stack || err)
+              log(`K3 error: ${result.error}`)
+            } finally {
+              result.stop = await env.closeGracefully()
+              await env.stopServers()
+              result.sink = env.checkSinkClean()
+              env.saveArtifacts('k3')
+              result.credAfter = clearCredMan()
+              writeResult('k3', result)
+            }
+            return result
+          }
+
+          // ============================================================
+          // CASE K4: Two quick Antigravity switches, A and then B at once,
+          // with 3 terminals, also while the first restart is under way,
+          // 5 rounds: every terminal ends on B, same conversation.
+          // ============================================================
+          async function runK4() {
+            log('=== Running K4 ===')
+            const credBefore = clearCredMan()
+            const env = new CaseEnv('k4')
+            const result = { case: 'K4', credBefore, pass: false, atOnceRounds: [], midRestartRounds: [] }
+            try {
+              env.prepare(['--auto-switch-off', '--agy-policy', 'restart', '--surface', 'terminal'])
+              const fixedEnd = Date.now() + 4 * 3600 * 1000
+              env.writeScenario({
+                caseName: 'k4',
+                accounts: {
+                  a: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
+                  b: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
+                  c: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd }
+                }
+              })
+              const { pathProof } = await env.launch('k4')
+              result.pathProof = pathProof
+              const ids = await env.seedAgyAccounts(['a', 'b', 'c'])
+              result.ids = ids
+
+              // Start on C and launch 3 live agy terminals
+              await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.c, runningSessions: 'keep' })
+              await sleep(500)
+
+              const panes = []
+              for (let i = 1; i <= 3; i += 1) {
+                const t = await env.launchTerminalAgent('antigravity')
+                const ev = await env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/start' && e.paneKey === t.paneKey && e.account === 'c', 25_000)
+                if (!ev.hit) throw new Error(`K4 terminal ${i} did not start on C`)
+                await env.writePty(t.ptyId, `K4_INIT_T${i}`, true)
+                await env.waitScreen(t.ptyId, new RegExp(`TUI_REPLY account=c.*K4_INIT_T${i}`), 15_000)
+                panes.push({ index: i, paneKey: t.paneKey, origConvId: ev.hit.convId })
+              }
+              result.panes = panes
+              result.terminalHost = env.proveTerminalHost()
+
+              async function ensureAllOnAccount(sub, tag) {
+                const curList = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+                if (curList.selectedAccountId !== ids[sub]) {
+                  const preIdx = readJsonl(env.agyLogPath).length
+                  await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids[sub] })
+                  // Wait for all 3 panes to start on sub
+                  const dead = Date.now() + 45_000
+                  while (Date.now() < dead) {
+                    const evs = readJsonl(env.agyLogPath).slice(preIdx)
+                    const ok = panes.every((p) => evs.some((e) => e.event === 'tui/start' && e.paneKey === p.paneKey && e.account === sub))
+                    if (ok) break
+                    await sleep(300)
+                  }
+                  await sleep(1500)
+                }
+                // Verify live probe on sub
+                const ptys = await env.getPtys()
+                for (const p of panes) {
+                  const cur = ptys.find((x) => x.paneKey === p.paneKey)
+                  if (!cur) throw new Error(`${tag}: missing PTY for pane ${p.index}`)
+                  const pre = readJsonl(env.agyLogPath).length
+                  await env.writePty(cur.id, `K4_RESET_${tag}_T${p.index}`, true)
+                  const pr = await env.waitLogEvent(
+                    env.agyLogPath,
+                    (e) => e.event === 'tui/prompt' && e.paneKey === p.paneKey && e.text.includes(`K4_RESET_${tag}_T${p.index}`),
+                    15_000,
+                    pre
+                  )
+                  if (!pr.hit || pr.hit.account !== sub) {
+                    throw new Error(`${tag}: reset probe pane ${p.index} expected ${sub}, got ${pr.hit?.account}`)
+                  }
+                }
+              }
+
+              async function runOneRound(mode, r) {
+                const tag = `${mode}_${r}`
+                log(`K4 round ${tag}`)
+                await ensureAllOnAccount('c', tag)
+                const ptysBefore = await env.getPtys()
+                const ptyMapBefore = Object.fromEntries(panes.map((p) => [p.paneKey, ptysBefore.find((x) => x.paneKey === p.paneKey)?.id]))
+                const preIdx = readJsonl(env.agyLogPath).length
+
+                if (mode === 'at_once') {
+                  // Fire A and B at once without awaiting A first
+                  const pA = env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.a })
+                  await sleep(15)
+                  const pB = env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b })
+                  await Promise.all([pA, pB])
+                } else {
+                  // Fire A, wait until first restart is actively under way (a PTY ID changes or an agy exits), then fire B
+                  const pA = env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.a })
+                  let triggerReason = 'timeout'
+                  const watchEnd = Date.now() + 3000
+                  while (Date.now() < watchEnd) {
+                    const curPtys = await env.getPtys()
+                    const changed = panes.some((p) => {
+                      const cur = curPtys.find((x) => x.paneKey === p.paneKey)?.id
+                      return cur && cur !== ptyMapBefore[p.paneKey]
+                    })
+                    const evs = readJsonl(env.agyLogPath).slice(preIdx)
+                    const exited = evs.some((e) => e.event === 'exit' || e.event === 'signal')
+                    if (changed) { triggerReason = 'pty_changed'; break }
+                    if (exited) { triggerReason = 'agy_exited'; break }
+                    await sleep(50)
+                  }
+                  const pB = env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b })
+                  await Promise.all([pA, pB])
+                  log(`K4 ${tag} second switch triggered on: ${triggerReason}`)
+                }
+
+                // Wait until all 3 panes have restarted at least once and settled (quiet for 4.5s)
+                const settleDead = Date.now() + 40_000
+                let lastStartCount = 0
+                let quietSince = Date.now()
+                while (Date.now() < settleDead) {
+                  const starts = readJsonl(env.agyLogPath).slice(preIdx).filter((e) => e.event === 'tui/start')
+                  if (starts.length !== lastStartCount) {
+                    lastStartCount = starts.length
+                    quietSince = Date.now()
+                  }
+                  const allHaveStart = panes.every((p) => starts.some((e) => e.paneKey === p.paneKey))
+                  if (allHaveStart && Date.now() - quietSince >= 4500) break
+                  await sleep(300)
+                }
+
+                // Probe every terminal to prove its ACTUAL live account and conversation ID
+                const ptysAfter = await env.getPtys()
+                const probes = []
+                for (const p of panes) {
+                  const cur = ptysAfter.find((x) => x.paneKey === p.paneKey)
+                  const preProbe = readJsonl(env.agyLogPath).length
+                  let probeHit = null
+                  if (cur) {
+                    await env.writePty(cur.id, `K4_PROBE_${tag}_T${p.index}`, true)
+                    const w = await env.waitLogEvent(
+                      env.agyLogPath,
+                      (e) => e.event === 'tui/prompt' && e.paneKey === p.paneKey && e.text.includes(`K4_PROBE_${tag}_T${p.index}`),
+                      15_000,
+                      preProbe
+                    )
+                    probeHit = w.hit
+                  }
+                  const startsForPane = readJsonl(env.agyLogPath)
+                    .slice(preIdx)
+                    .filter((e) => e.event === 'tui/start' && e.paneKey === p.paneKey)
+                    .map((e) => ({ account: e.account, convId: e.convId, resumed: e.resumed, pid: e.pid }))
+                  probes.push({
+                    index: p.index,
+                    origConvId: p.origConvId,
+                    finalAccount: probeHit?.account || null,
+                    finalConvId: probeHit?.convId || null,
+                    sameConv: probeHit?.convId === p.origConvId,
+                    onB: probeHit?.account === 'b',
+                    starts: startsForPane
+                  })
+                }
+                const roundPass = probes.every((x) => x.onB && x.sameConv)
+                const listAfter = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+                const idToSub = Object.fromEntries(Object.entries(ids).map(([k, v]) => [v, k]))
+                return {
+                  round: r,
+                  mode,
+                  pass: roundPass,
+                  selectedAfter: idToSub[listAfter.selectedAccountId] || listAfter.selectedAccountId,
+                  activeAfter: idToSub[listAfter.activeAccountId] || listAfter.activeAccountId,
+                  probes
+                }
+              }
+
+              for (let r = 1; r <= 5; r += 1) {
+                result.atOnceRounds.push(await runOneRound('at_once', r))
+              }
+              for (let r = 1; r <= 5; r += 1) {
+                result.midRestartRounds.push(await runOneRound('mid_restart', r))
+              }
+
+              result.atOncePassCount = result.atOnceRounds.filter((x) => x.pass).length
+              result.midRestartPassCount = result.midRestartRounds.filter((x) => x.pass).length
+              result.pass =
+                result.atOnceRounds.every((x) => x.pass) &&
+                result.midRestartRounds.every((x) => x.pass)
+            } catch (err) {
+              result.error = String(err.stack || err)
+              log(`K4 error: ${result.error}`)
+            } finally {
+              result.stop = await env.closeGracefully()
+              await env.stopServers()
+              result.sink = env.checkSinkClean()
+              env.saveArtifacts('k4')
+              result.credAfter = clearCredMan()
+              writeResult('k4', result)
+            }
+            return result
+          }
+
+          // ============================================================
+          // CASE K5 + K7:
+          // K5: Rename C at the same moment as choosing B, 10 rounds:
+          //     the name stays. Add D and remove D during a switch:
+          //     the list is right, all logins still work.
+          // K7: Restart Orca afterwards: selection, names and logins
+          //     as before, every terminal on its account.
+          // ============================================================
+          async function runK5K7() {
+            log('=== Running K5 + K7 ===')
+            const credBefore = clearCredMan()
+            const env = new CaseEnv('k5k7')
+            const k5 = { case: 'K5', credBefore, renameRounds: [], pass: false }
+            const k7 = { case: 'K7', pass: false }
+            try {
+              env.prepare(['--auto-switch-off', '--agy-policy', 'keep', '--claude-policy', 'keep', '--surface', 'terminal'])
+              const fixedEnd = Date.now() + 4 * 3600 * 1000
+              env.writeScenario({
+                caseName: 'k5k7',
+                accounts: {
+                  a: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
+                  b: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
+                  c: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd },
+                  d: { gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9, quotaResetAtMs: fixedEnd }
+                }
+              })
+              const { pathProof } = await env.launch('k5-boot1')
+              k5.pathProof = pathProof
+              const ids = await env.seedAgyAccounts(['a', 'b', 'c'], { a: 'Account A', b: 'Account B', c: 'Account C' })
+              k5.ids = { ...ids }
+
+              const inspectAgy = async () => {
+                const s = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+                const idToSub = Object.fromEntries(Object.entries(ids).map(([k, v]) => [v, k]))
+                return {
+                  saved: (s.accounts || []).map((x) => x.subject).sort(),
+                  selected: idToSub[s.selectedAccountId] || s.selectedAccountId,
+                  active: idToSub[s.activeAccountId] || s.activeAccountId,
+                  names: Object.fromEntries((s.accounts || []).map((x) => [x.subject, x.displayName || null])),
+                  signedOut: Boolean(s.chatAgySignedOut),
+                  cred: readCredMan()
+                }
+              }
+
+              const verifyLoginWorks = async (sub) => {
+                await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids[sub], runningSessions: 'keep' })
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
+                await sleep(250)
+                const r = spawnSync(path.join(BIN_DIR, 'agy.exe'), ['usage', '--output-format', 'json'], {
+                  env: env.launchEnv,
+                  encoding: 'utf8',
+                  timeout: 12_000
+                })
+                const cred = readCredMan()
+                return { sub, exitCode: r.status, ok: r.status === 0 && cred?.sub === sub, accessToken: cred?.accessToken || null }
+              }
+
+              // --- K5a: 10 concurrent Rename C + Select B rounds (with A token renewal each round) ---
+              for (let n = 1; n <= 10; n += 1) {
+                // Renew A in CredMan (revokes A's old token so Orca must persist the new one during switch!)
+                const ren = spawnSync(path.join(BIN_DIR, 'agy.exe'), ['check-renew', `r${n}`], {
+                  env: env.launchEnv,
+                  encoding: 'utf8',
+                  timeout: 10_000
+                })
+                if (ren.status !== 0) throw new Error(`check-renew r${n} failed: ${ren.stderr || ren.stdout}`)
+                const targetName = `Account C v${n}`
+                await Promise.all([
+                  env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b, runningSessions: 'keep' }),
+                  env.rpc('accounts.antigravityRename', { target: { runtime: 'host' }, accountId: ids.c, displayName: targetName })
+                ])
+                const st = await inspectAgy()
+                // Verify A retained its renewed login when switching back
+                const checkA = await verifyLoginWorks('a')
+                const roundOk =
+                  st.selected === 'b' &&
+                  st.active === 'b' &&
+                  st.names.c === targetName &&
+                  !st.signedOut &&
+                  st.cred?.sub === 'b' &&
+                  checkA.ok &&
+                  checkA.accessToken === `synthetic-a-r${n}`
+                k5.renameRounds.push({ n, targetName, seenName: st.names.c, selected: st.selected, active: st.active, aRenewedOk: checkA.ok, aToken: checkA.accessToken, pass: roundOk })
+              }
+
+              // --- K5b: Add D during switch, then Remove D during switch ---
+              writeCredMan('d', 4)
+              const [addRes] = await Promise.all([
+                env.rpc('accounts.antigravityAddCurrent', { runtime: 'host' }),
+                env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b, runningSessions: 'keep' })
+              ])
+              const foundD = (addRes?.accounts || []).find((a) => a.subject === 'd')
+              if (foundD) ids.d = foundD.id
+              const afterAdd = await inspectAgy()
+
+              let afterRemove = null
+              if (ids.d) {
+                await Promise.all([
+                  env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.a, runningSessions: 'keep' }),
+                  env.rpc('accounts.antigravityRemove', { target: { runtime: 'host' }, accountId: ids.d })
+                ])
+                afterRemove = await inspectAgy()
+              }
+
+              const postLogins = []
+              for (const sub of ['c', 'b', 'a']) {
+                postLogins.push(await verifyLoginWorks(sub))
+              }
+
+              const k5aPass = k5.renameRounds.every((r) => r.pass)
+              const k5bPass =
+                afterAdd.saved.join(',') === 'a,b,c,d' &&
+                afterAdd.names.c === 'Account C v10' &&
+                Boolean(afterRemove && afterRemove.saved.join(',') === 'a,b,c' && afterRemove.names.c === 'Account C v10' && !afterRemove.signedOut) &&
+                postLogins.every((x) => x.ok)
+
+              k5.afterAdd = afterAdd
+              k5.afterRemove = afterRemove
+              k5.postLogins = postLogins
+              k5.renamePassCount = k5.renameRounds.filter((r) => r.pass).length
+              k5.pass = k5aPass && k5bPass
+
+              // --- K7: Open terminals on their accounts, screenshot accounts menu, cold-restart Orca, verify everything ---
+              await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b, runningSessions: 'keep' })
+              await env.page.evaluate(() => window.api.codexAccounts.select({ accountId: 'fake-acct-b', runtime: 'host' }))
+              await env.page.evaluate(() => window.api.claudeAccounts.select({ accountId: 'qa-claude-b', runtime: 'host' }))
+              await sleep(600)
+
+              const tAgy = await env.launchTerminalAgent('antigravity')
+              const evAgy1 = await env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/start' && e.paneKey === tAgy.paneKey && e.account === 'b', 25_000)
+              if (!evAgy1.hit) throw new Error('K7 agy did not start on b')
+              await env.writePty(tAgy.ptyId, 'K7_AGY_BEFORE', true)
+              await env.waitScreen(tAgy.ptyId, /TUI_REPLY account=b.*K7_AGY_BEFORE/, 15_000)
+
+              const tCodex = await env.launchTerminalAgent('codex')
+              const evCodex1 = await env.waitLogEvent(env.codexLogPath, (e) => e.event === 'codex/start' && e.paneKey === tCodex.paneKey && e.account === 'acct_fake_b', 25_000)
+              if (!evCodex1.hit) throw new Error('K7 codex did not start on acct_fake_b')
+              await env.writePty(tCodex.ptyId, 'K7_CODEX_BEFORE', true)
+              await env.waitScreen(tCodex.ptyId, /CODEX_REPLY account=acct_fake_b.*K7_CODEX_BEFORE/, 15_000)
+
+              const tClaude = await env.launchTerminalAgent('claude')
+              const evClaude1 = await env.waitLogEvent(env.claudeLogPath, (e) => e.event === 'claude/start' && e.paneKey === tClaude.paneKey && e.account === 'claude-b@example.invalid', 25_000)
+              if (!evClaude1.hit) throw new Error('K7 claude did not start on claude-b@example.invalid')
+              await env.writePty(tClaude.ptyId, 'K7_CLAUDE_BEFORE', true)
+              await env.waitScreen(tClaude.ptyId, /CLAUDE_REPLY account=claude-b@example\.invalid.*K7_CLAUDE_BEFORE/, 15_000)
+
+              k5.terminalHost = env.proveTerminalHost()
+
+              // Screenshot the Antigravity accounts menu (names only, clean for scan)
+              try {
+                const usageBtn = env.page.locator('button[aria-label="Usage"]:visible').first()
+                await usageBtn.click({ force: true, timeout: 5_000 })
+                await sleep(700)
+                const row = env.page.locator('[role="menu"]:visible').getByText('Antigravity', { exact: true }).first()
+                await row.hover({ timeout: 5_000 })
+                await sleep(800)
+                await env.snap('k5-k7-accounts.png')
+                await env.page.keyboard.press('Escape').catch(() => {})
+                await sleep(300)
+              } catch (e) {
+                log(`K5/K7 menu screenshot skipped: ${e.message}`)
+              }
+
+              const beforeRestart = await inspectAgy()
+              k7.beforeRestart = beforeRestart
+              k7.firstClose = await env.closeGracefully()
+
+              // Cold-restart Orca on the SAME userData & homeDir
+              const preAgyIdx = readJsonl(env.agyLogPath).length
+              const preCodexIdx = readJsonl(env.codexLogPath).length
+              const preClaudeIdx = readJsonl(env.claudeLogPath).length
+              await env.launch('k7-boot2')
+              await sleep(3000)
+
+              const afterRestart = await inspectAgy()
+              k7.afterRestart = afterRestart
+
+              // Wake all 3 terminals by clicking tabs / wake buttons
+              const wakeEnd = Date.now() + 30_000
+              while (Date.now() < wakeEnd) {
+                const ptys = await env.getPtys()
+                if (
+                  ptys.some((p) => p.paneKey === tAgy.paneKey) &&
+                  ptys.some((p) => p.paneKey === tCodex.paneKey) &&
+                  ptys.some((p) => p.paneKey === tClaude.paneKey)
+                ) {
+                  break
+                }
+                const tabs = await env.page.locator('[data-tab-id]:visible').all()
+                for (const tab of tabs) {
+                  await tab.click({ force: true, timeout: 1500 }).catch(() => {})
+                  await sleep(1200)
+                  const wakeBtn = env.page.locator('button:visible').filter({ hasText: /Resume this terminal|Wake terminal|Resume terminal|Resume agent|^Wake$|^Resume$/i }).first()
+                  if (await wakeBtn.isVisible().catch(() => false)) {
+                    await wakeBtn.click({ force: true }).catch(() => {})
+                    await sleep(1200)
+                  }
+                }
+                await sleep(600)
+              }
+
+              const ptys2 = await env.getPtys()
+              const agyPty2 = ptys2.find((p) => p.paneKey === tAgy.paneKey)
+              const codexPty2 = ptys2.find((p) => p.paneKey === tCodex.paneKey)
+              const claudePty2 = ptys2.find((p) => p.paneKey === tClaude.paneKey)
+
+              const evAgy2 = await env.waitLogEvent(env.agyLogPath, (e) => e.event === 'tui/start' && e.paneKey === tAgy.paneKey, 20_000, preAgyIdx)
+              const evCodex2 = await env.waitLogEvent(env.codexLogPath, (e) => e.event === 'codex/start' && e.paneKey === tCodex.paneKey, 20_000, preCodexIdx)
+              const evClaude2 = await env.waitLogEvent(env.claudeLogPath, (e) => e.event === 'claude/start' && e.paneKey === tClaude.paneKey, 20_000, preClaudeIdx)
+
+              let agyReply2 = false
+              if (agyPty2) {
+                await env.writePty(agyPty2.id, 'K7_AGY_AFTER', true)
+                agyReply2 = (await env.waitScreen(agyPty2.id, /TUI_REPLY account=b.*K7_AGY_AFTER/, 15_000)).matched
+              }
+              let codexReply2 = false
+              if (codexPty2) {
+                await env.writePty(codexPty2.id, 'K7_CODEX_AFTER', true)
+                codexReply2 = (await env.waitScreen(codexPty2.id, /CODEX_REPLY account=acct_fake_b.*K7_CODEX_AFTER/, 15_000)).matched
+              }
+              let claudeReply2 = false
+              if (claudePty2) {
+                await env.writePty(claudePty2.id, 'K7_CLAUDE_AFTER', true)
+                claudeReply2 = (await env.waitScreen(claudePty2.id, /CLAUDE_REPLY account=claude-b@example\.invalid.*K7_CLAUDE_AFTER/, 15_000)).matched
+              }
+
+              // Verify all 3 Antigravity logins still work after restart
+              const restartLogins = []
+              for (const sub of ['c', 'a', 'b']) {
+                restartLogins.push(await verifyLoginWorks(sub))
+              }
+
+              k7.terminalHost = env.proveTerminalHost()
+              k7.terminals = {
+                agy: { account: evAgy2.hit?.account || null, sameConv: evAgy2.hit?.convId === evAgy1.hit.convId, replyOk: agyReply2 },
+                codex: { account: evCodex2.hit?.account || null, sameConv: evCodex2.hit?.sessionId === evCodex1.hit.sessionId, replyOk: codexReply2 },
+                claude: { account: evClaude2.hit?.account || null, sameConv: evClaude2.hit?.sessionId === evClaude1.hit.sessionId, replyOk: claudeReply2 }
+              }
+              k7.restartLogins = restartLogins
+              k7.pass =
+                afterRestart.selected === 'b' &&
+                afterRestart.active === 'b' &&
+                !afterRestart.signedOut &&
+                afterRestart.names.a === 'Account A' &&
+                afterRestart.names.b === 'Account B' &&
+                afterRestart.names.c === 'Account C v10' &&
+                restartLogins.every((x) => x.ok) &&
+                k7.terminals.agy.account === 'b' && k7.terminals.agy.sameConv && agyReply2 &&
+                k7.terminals.codex.account === 'acct_fake_b' && k7.terminals.codex.sameConv && codexReply2 &&
+                k7.terminals.claude.account === 'claude-b@example.invalid' && k7.terminals.claude.sameConv && claudeReply2
+            } catch (err) {
+              const msg = String(err.stack || err)
+              k5.error = k5.error || msg
+              k7.error = k7.error || msg
+              log(`K5/K7 error: ${msg}`)
+            } finally {
+              k7.secondClose = await env.closeGracefully()
+              await env.stopServers()
+              k5.sink = env.checkSinkClean()
+              k7.sink = k5.sink
+              env.saveArtifacts('k5k7')
+              k7.credAfter = clearCredMan()
+              writeResult('k5', k5)
+              writeResult('k7', k7)
+            }
+            return { k5, k7 }
+          }
+
+          const RUNNERS = { k1: runK1, k2: runK2, k3: runK3, k4: runK4, k5_k7: runK5K7 }
+          for (const c of casesFilter) {
+            if (!RUNNERS[c]) {
+              log(`Unknown case: ${c}`)
+              process.exit(2)
+            }
+            const r = await RUNNERS[c]()
+            log(`Finished ${c}: pass=${JSON.stringify(r?.pass ?? { k5: r?.k5?.pass, k7: r?.k7?.pass })}`)
+          }
+          END_FIXTURE
+      - name: Compile stand-ins and configure firewall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          New-Item -ItemType Directory -Force -Path standins | Out-Null
+          $nodeExe = (Get-Command node.exe).Source
+          Copy-Item -LiteralPath $nodeExe -Destination standins\run-agy.exe -Force
+          Copy-Item -LiteralPath $nodeExe -Destination standins\run-codex.exe -Force
+          Copy-Item -LiteralPath $nodeExe -Destination standins\run-claude.exe -Force
+          Copy-Item -LiteralPath agy.mjs -Destination standins\agy.mjs -Force
+          Copy-Item -LiteralPath codex.mjs -Destination standins\codex.mjs -Force
+          Copy-Item -LiteralPath claude.mjs -Destination standins\claude.mjs -Force
+
+          & $csc /nologo /optimize /out:standins\cred-tool.exe cred-tool.cs
+          if ($LASTEXITCODE -ne 0) { throw 'csc cred-tool failed' }
+          & $csc /nologo /optimize /define:AGENT_AGY /out:standins\agy.exe shim.cs
+          if ($LASTEXITCODE -ne 0) { throw 'csc agy failed' }
+          & $csc /nologo /optimize /define:AGENT_CODEX /out:standins\codex.exe shim.cs
+          if ($LASTEXITCODE -ne 0) { throw 'csc codex failed' }
+          & $csc /nologo /optimize /define:AGENT_CLAUDE /out:standins\claude.exe shim.cs
+          if ($LASTEXITCODE -ne 0) { throw 'csc claude failed' }
+          & $csc /nologo /optimize /out:standins\editor.exe editor.cs
+          if ($LASTEXITCODE -ne 0) { throw 'csc editor failed' }
+
+          $binDir = (Resolve-Path 'standins').Path
+          Add-Content -Path $env:GITHUB_ENV -Value "STANDIN_BIN_DIR=$binDir"
+          $credCheck = (& standins\cred-tool.exe check).Trim()
+          Set-Content -Path evidence\cred-before.txt -Value $credCheck
+          if ($credCheck -ne 'antigravity=ABSENT antigravity-unified=ABSENT') {
+            throw "unexpected initial credentials: $credCheck"
+          }
+
+          $agyVer = (& standins\agy.exe --version).Trim()
+          $codexVer = (& standins\codex.exe --version).Trim()
+          $claudeVer = (& standins\claude.exe --version).Trim()
+          Add-Content -Path evidence\version.txt -Value "standin_agy=$agyVer standin_codex=$codexVer standin_claude=$claudeVer"
+
+          Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True
+          Copy-Item -LiteralPath 'C:\Windows\System32\curl.exe' -Destination 'probe-curl.exe' -Force
+          $probeExe = (Resolve-Path 'probe-curl.exe').Path
+
+          $exes = New-Object System.Collections.Generic.List[string]
+          $exes.Add($probeExe)
+          foreach ($dir in @('pkg', 'standins')) {
+            if (Test-Path $dir) {
+              Get-ChildItem -Path $dir -Recurse -Filter '*.exe' | ForEach-Object { $exes.Add($_.FullName) }
+            }
+          }
+          $ipv4Blocked = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255')
+          $ipv6Blocked = '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+          $idx = 0
+          foreach ($exePath in ($exes | Select-Object -Unique)) {
+            $idx++
+            New-NetFirewallRule -DisplayName "CheckBlock4-$idx" -Group 'CheckBlock' -Direction Outbound -Action Block -Profile Any -Enabled True -Program $exePath -RemoteAddress $ipv4Blocked | Out-Null
+            New-NetFirewallRule -DisplayName "CheckBlock6-$idx" -Group 'CheckBlock' -Direction Outbound -Action Block -Profile Any -Enabled True -Program $exePath -RemoteAddress $ipv6Blocked | Out-Null
+          }
+
+          & C:\Windows\System32\curl.exe --noproxy '*' -ksI --connect-timeout 6 https://1.1.1.1 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "unblocked probe failed ($LASTEXITCODE)" }
+          & $probeExe --noproxy '*' -ksI --connect-timeout 5 https://1.1.1.1 2>&1 | Out-Null
+          $blockedRc = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+          if ($blockedRc -eq 0) { throw 'firewall did not block probe-curl.exe' }
+          @(
+            "firewall_rules_exes=$idx"
+            "unblocked_probe=ok"
+            "blocked_probe_rc=$blockedRc"
+          ) | Set-Content -Path evidence\network.txt
+          exit 0
+      - name: Run desktop account checks
+        shell: pwsh
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $qaRoot = 'C:\t\w'
+          New-Item -ItemType Directory -Force -Path $qaRoot | Out-Null
+          $env:WORKTREE = (Get-Location).Path
+          $env:HARNESS_DIR = (Get-Location).Path
+          $env:QA_ROOT = $qaRoot
+          $env:OUT_DIR = (Resolve-Path 'evidence').Path
+          $env:CDP_PORT = '9400'
+          $env:SINK_PORT = '9402'
+          $env:ORCA_BACKGROUND_LAUNCH = '1'
+          foreach ($c in ($env:GROUP -split '\s+' | Where-Object { $_ })) {
+            & .\probe-curl.exe --noproxy '*' -ksI --connect-timeout 4 https://1.1.1.1 2>&1 | Out-Null
+            $pRc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($pRc -eq 0) { throw "firewall dropped before $c" }
+            Add-Content -Path evidence\network.txt -Value "loopback_only_verified_before=$c rc=$pRc"
+            & node drive.mjs --cases $c
+            $global:LASTEXITCODE = 0
+            Start-Sleep -Seconds 2
+          }
+          $credAfter = (& standins\cred-tool.exe check).Trim()
+          Set-Content -Path evidence\cred-after.txt -Value $credAfter
+          Copy-Item -LiteralPath standins\starts.log -Destination evidence\starts.log -ErrorAction SilentlyContinue
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: win-${{ matrix.group }}
+          path: |
+            evidence/version.txt
+            evidence/checksum.txt
+            evidence/network.txt
+            evidence/cred-before.txt
+            evidence/cred-after.txt
+            evidence/starts.log
+            evidence/results-*.json
+            evidence/driver.log
+            evidence/*-agy.jsonl
+            evidence/*-codex.jsonl
+            evidence/*-claude.jsonl
+            evidence/*-sink.log
+            evidence/*.png
+          retention-days: 1

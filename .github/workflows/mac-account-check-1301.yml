@@ -1576,6 +1576,7 @@ jobs:
                 ORCA_BACKGROUND_LAUNCH: '1',
                 ORCA_DISABLE_MACOS_LOGIN_SHELL: '1',
                 ORCA_E2E_USER_DATA_DIR: this.userData,
+                ORCA_E2E_HOME_DIR: process.env.HOME || '',
                 DISABLE_AUTOUPDATER: '1',
                 DO_NOT_TRACK: '1',
                 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
@@ -1607,6 +1608,7 @@ jobs:
               const dead = Date.now() + 45_000
               let cdpReady = false
               while (Date.now() < dead) {
+                if (this.child.exitCode !== null || this.child.signalCode) break
                 try {
                   const r = await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`, { signal: AbortSignal.timeout(2000) })
                   if (r.ok) { cdpReady = true; break }
@@ -1707,13 +1709,13 @@ jobs:
                   const txt = (await dlg.innerText().catch(() => '')) || ''
                   if (/account switched|Restart \d+|Restart session/i.test(txt)) continue
                   const closeBtn = dlg.locator('button:has-text("Close"), button[aria-label*="Close" i], button:has-text("Not now")').last()
-                  if (await closeBtn.isVisible().catch(() => false)) {
-                    await closeBtn.click({ force: true, timeout: 1000 }).catch(() => {})
           END_OF_FILE
       - name: Prepare drive.mjs
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+                  if (await closeBtn.isVisible().catch(() => false)) {
+                    await closeBtn.click({ force: true, timeout: 1000 }).catch(() => {})
                     await sleep(200)
                   } else {
                     await this.page.keyboard.press('Escape').catch(() => {})
@@ -2012,12 +2014,13 @@ jobs:
               await session.switchAccountUI('Antigravity', 'b@example.invalid')
               const restartBtn = session.page.locator('[data-sonner-toast] button:has-text("Restart now"), [role="dialog"] button:has-text("Restart")').first()
               await restartBtn.waitFor({ state: 'visible', timeout: 15_000 })
-              log('[K1a] Restart button visible; now mutating panes 0..3 before clicking Restart')
           END_OF_FILE
       - name: Prepare drive.mjs
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+              log('[K1a] Restart button visible; now mutating panes 0..3 before clicking Restart')
+
               // Now mutate panes 0..3 in parallel BEFORE clicking Restart (fast so the toast stays open)!
               await Promise.all([
                 (async () => {
@@ -2316,13 +2319,13 @@ jobs:
                 row.refusalsA = refusalsA.length
                 row.promptsB = promptsB.length
                 row.sameConv = Boolean(refConv && contConv && refConv === contConv)
-                row.selectedB = agyList.selectedAccountId === ids.B
-                row.keychainTag = kc?.tag || null
           END_OF_FILE
       - name: Prepare drive.mjs
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+                row.selectedB = agyList.selectedAccountId === ids.B
+                row.keychainTag = kc?.tag || null
                 row.pass = Boolean(
                   row.refusalsA === 1 &&
                     row.promptsB === 1 &&
@@ -2621,13 +2624,13 @@ jobs:
                 const t0 = Date.now()
                 let switchATime = null
                 let switchBTime = null
-                let pA = null
-                let pB = null
           END_OF_FILE
       - name: Prepare drive.mjs
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+                let pA = null
+                let pB = null
 
                 if (mode === 'at-once-0ms') {
                   switchATime = Date.now() - t0
@@ -2926,13 +2929,13 @@ jobs:
 
               await session.launch('k7-boot2')
               await sleep(2500)
-
-              const hostAfter = session.verifyPackagedTerminalHost()
           END_OF_FILE
       - name: Prepare drive.mjs
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+
+              const hostAfter = session.verifyPackagedTerminalHost()
               const agyListAfter = await session.rpc('accounts.antigravityList', {})
               const allAccountsAfter = await session.rpc('accounts.list', {})
               const acctCAfter = (agyListAfter.accounts || []).find((a) => a.id === ids.C)

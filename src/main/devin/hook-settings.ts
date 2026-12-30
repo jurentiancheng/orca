@@ -2,30 +2,29 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
   buildManagedCommandHook,
-  type HookDefinition,
   type HooksConfig
 } from '../agent-hooks/installation/configuration/hook-config-schema'
+import {
+  hookEventList,
+  hooksObject
+} from '../agent-hooks/installation/configuration/hook-settings-shape'
+import { isPlainRecord } from '#shared/validation/plain-record'
 import {
   createManagedCommandMatcher,
   removeManagedCommands
 } from '../agent-hooks/installation/commands/managed-hook-command-matching'
 import { resolveXdgAppConfigDirectory } from '../../shared/agent-launch/environment/xdg-app-config-directory'
-import { getSharedManagedScriptPath } from '../agent-hooks/installation/scripts/managed-hook-script-path'
-import { wrapPosixHookCommand } from '../agent-hooks/installation/commands/posix-hook-command'
-import { wrapWindowsBatchHookCommand } from '../agent-hooks/installation/commands/windows-direct-cmd-hook-command'
 
-const DEVIN_SCRIPT_BASE = 'devin-hook'
-
-export const DEVIN_EVENTS = [
-  { eventName: 'SessionStart', definition: { hooks: [{ type: 'command', command: '' }] } },
-  { eventName: 'UserPromptSubmit', definition: { hooks: [{ type: 'command', command: '' }] } },
-  { eventName: 'Stop', definition: { hooks: [{ type: 'command', command: '' }] } },
-  { eventName: 'PostCompaction', definition: { hooks: [{ type: 'command', command: '' }] } },
-  { eventName: 'SessionEnd', definition: { hooks: [{ type: 'command', command: '' }] } },
-  // Omit matchers: Devin expects regexes, so Claude's "*" is invalid.
-  { eventName: 'PreToolUse', definition: { hooks: [{ type: 'command', command: '' }] } },
-  { eventName: 'PostToolUse', definition: { hooks: [{ type: 'command', command: '' }] } },
-  { eventName: 'PermissionRequest', definition: { hooks: [{ type: 'command', command: '' }] } }
+// No matchers: Devin expects regexes, so Claude's "*" is invalid.
+export const DEVIN_EVENT_NAMES = [
+  'SessionStart',
+  'UserPromptSubmit',
+  'Stop',
+  'PostCompaction',
+  'SessionEnd',
+  'PreToolUse',
+  'PostToolUse',
+  'PermissionRequest'
 ] as const
 
 export function getDevinConfigPath(): string {
@@ -43,49 +42,22 @@ export function getDevinConfigPath(): string {
   )
 }
 
-export function getDevinManagedScriptFileName(): string {
-  return process.platform === 'win32' ? `${DEVIN_SCRIPT_BASE}.cmd` : `${DEVIN_SCRIPT_BASE}.sh`
-}
-
-export function getDevinPosixManagedScriptFileName(): string {
-  return `${DEVIN_SCRIPT_BASE}.sh`
-}
-
-export function getDevinManagedScriptPath(): string {
-  return getSharedManagedScriptPath(getDevinManagedScriptFileName())
-}
-
 export function getDevinRemoteConfigPath(remoteHome: string): string {
   return `${remoteHome.replace(/\/$/, '')}/.config/devin/config.json`
-}
-
-export function getDevinManagedCommand(scriptPath: string): string {
-  if (process.platform === 'win32') {
-    return wrapWindowsBatchHookCommand(scriptPath)
-  }
-  return wrapPosixHookCommand(scriptPath)
-}
-
-export function getDevinRemoteManagedCommand(scriptPath: string): string {
-  return wrapPosixHookCommand(scriptPath)
 }
 
 export function applyDevinManagedHooks(
   config: HooksConfig,
   command: string,
-  scriptFileName = getDevinManagedScriptFileName()
+  scriptFileName: string
 ): HooksConfig {
-  const nextHooks = { ...config.hooks }
+  const nextHooks = { ...hooksObject(config.hooks) }
   const isManagedCommand = createManagedCommandMatcher(scriptFileName)
 
-  for (const event of DEVIN_EVENTS) {
-    const current = Array.isArray(nextHooks[event.eventName]) ? nextHooks[event.eventName] : []
+  for (const eventName of DEVIN_EVENT_NAMES) {
+    const current = hookEventList(nextHooks, eventName)
     const cleaned = removeManagedCommands(current, isManagedCommand)
-    const definition: HookDefinition = {
-      ...event.definition,
-      hooks: [buildManagedCommandHook(command)]
-    }
-    nextHooks[event.eventName] = [...cleaned, definition]
+    nextHooks[eventName] = [...cleaned, { hooks: [buildManagedCommandHook(command)] }]
   }
 
   return { ...config, hooks: nextHooks }
@@ -93,11 +65,14 @@ export function applyDevinManagedHooks(
 
 export function removeDevinManagedHooks(
   config: HooksConfig,
-  scriptFileName = getDevinManagedScriptFileName()
+  scriptFileName: string
 ): {
   config: HooksConfig
   changed: boolean
 } {
+  if (!isPlainRecord(config.hooks)) {
+    return { config, changed: false }
+  }
   const nextHooks = { ...config.hooks }
   const isManagedCommand = createManagedCommandMatcher(scriptFileName)
   let changed = false

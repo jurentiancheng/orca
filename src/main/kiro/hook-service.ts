@@ -8,23 +8,20 @@ import type {
 } from '../../shared/agent-hook-listener/configuration/agent-hook-types'
 import { isDefinitiveAbsence } from '../../shared/errors/definitive-filesystem-absence'
 import { parseJsonWithoutByteOrderMark } from '../../shared/text/byte-order-mark'
-import { buildWindowsAgentHookPostCommand } from '../agent-hooks/installation/commands/windows-agent-hook-post-command'
 import { hooksJsonErrorStatus } from '../agent-hooks/installation/configuration/hooks-json-read'
 import { writeHooksJson } from '../agent-hooks/installation/configuration/hooks-json-write'
+import {
+  buildSpooledJsonPost,
+  buildStatusHookScript,
+  type HookScriptTarget
+} from '../agent-hooks/installation/scripts/status-hook-script'
 import { writeManagedScript } from '../agent-hooks/installation/scripts/managed-hook-script-write'
 import {
   listRemoteDirectory,
-  readTextFileRemote,
-  writeTextFileRemoteAtomic
+  editTextFileRemote
 } from '../agent-hooks/installation/remote/hook-text-files-remote'
 import { writeManagedScriptRemote } from '../agent-hooks/installation/scripts/managed-script-write-remote'
 import { refreshManagedScriptIfPresent } from '../agent-hooks/installation/scripts/managed-hook-script-refresh'
-import {
-  buildPosixHookPayloadCapture,
-  buildPosixHookSpoolLines,
-  buildWindowsCmdPaneEarlyExitLine
-} from '../agent-hooks/installation/scripts/hook-stdin-contract'
-import { buildPosixAgentHookPostCommand } from '../agent-hooks/installation/scripts/hook-post-command'
 import {
   applyManagedKiroHooks,
   getKiroAgentsDir,
@@ -55,36 +52,8 @@ import { isPlainRecord } from '../../shared/validation/plain-record'
 import { errorMessage } from '../../shared/errors/error-message'
 
 // Kiro injects hook stdout into model context; every path must stay silent.
-function getManagedScript(target: 'local' | 'posix' = 'local'): string {
-  if (target === 'local' && process.platform === 'win32') {
-    return [
-      '@echo off',
-      'setlocal DisableDelayedExpansion',
-      buildWindowsCmdPaneEarlyExitLine(),
-      buildWindowsAgentHookPostCommand('kiro'),
-      'exit /b 0',
-      ''
-    ].join('\r\n')
-  }
-
-  return [
-    '#!/bin/sh',
-    ...buildPosixHookPayloadCapture(),
-    ...buildPosixHookSpoolLines('kiro'),
-    // Refresh endpoint credentials for PTYs surviving an Orca restart.
-    'if [ -n "$ORCA_AGENT_HOOK_ENDPOINT" ] && [ -r "$ORCA_AGENT_HOOK_ENDPOINT" ]; then',
-    '  . "$ORCA_AGENT_HOOK_ENDPOINT" 2>/dev/null || :',
-    'fi',
-    'if [ -z "$ORCA_AGENT_HOOK_PORT" ] || [ -z "$ORCA_AGENT_HOOK_TOKEN" ] || [ -z "$ORCA_PANE_KEY" ]; then',
-    '  spool_hook_event',
-    '  exit 0',
-    'fi',
-    ...buildPosixAgentHookPostCommand('kiro').map((line, index, lines) =>
-      index === lines.length - 1 ? `${line} >/dev/null 2>&1 || spool_hook_event` : line
-    ),
-    'exit 0',
-    ''
-  ].join('\n')
+function getManagedScript(target: HookScriptTarget = 'local'): string {
+  return buildStatusHookScript('kiro', target, { post: buildSpooledJsonPost('kiro') }, {})
 }
 
 function noAgentsDetail(agentsDir: string): string {
@@ -271,19 +240,22 @@ export class KiroHookService {
       const files: AgentFileRead[] = []
       for (const fileName of fileNames) {
         const path = pathPosix.join(agentsDir, fileName)
-        const text = await readTextFileRemote(sftp, path)
-        // Deleted after the listing: same status as the local unreadable-file path.
-        const file: AgentFileRead =
-          text === null
-            ? { fileName, error: 'could not be read' }
-            : parseAgentConfig(fileName, text)
-        if ('error' in file) {
-          files.push(file)
-          continue
-        }
-        const next = applyManagedKiroHooks(file.config, command, isManaged)
-        await writeTextFileRemoteAtomic(sftp, path, serializeKiroAgentConfig(next))
-        files.push({ fileName, config: next })
+        const edited = await editTextFileRemote<AgentFileRead>(sftp, path, async (text) => {
+          // Deleted after the listing: same status as the local unreadable-file path.
+          const file: AgentFileRead =
+            text === null
+              ? { fileName, error: 'could not be read' }
+              : parseAgentConfig(fileName, text)
+          if ('error' in file) {
+            return { text: null, result: file }
+          }
+          const next = applyManagedKiroHooks(file.config, command, isManaged)
+          return { text: serializeKiroAgentConfig(next), result: { fileName, config: next } }
+        }).catch((err: unknown) => {
+          console.warn(`[agent-hooks] Kiro hooks not added to ${path}: ${errorMessage(err)}`)
+          return { fileName, error: `not updated: ${errorMessage(err)}` }
+        })
+        files.push(edited)
       }
       return withKiroStandaloneHooksStatus(buildStatus(agentsDir, files), standalone)
     } catch (err) {

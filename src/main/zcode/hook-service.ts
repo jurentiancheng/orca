@@ -1,22 +1,23 @@
 import type { ParseError } from 'jsonc-parser'
+import { refusedHookInstall } from '../agent-hooks/installation/configuration/hook-settings-shape'
 import { hooksJsonErrorStatus } from '../agent-hooks/installation/configuration/hooks-json-read'
 import { basename } from 'node:path'
 import type { SFTPWrapper } from 'ssh2'
 import type { AgentHookInstallStatus } from '#shared/agent-hook-listener/configuration/agent-hook-types'
 import { errorMessage } from '#shared/errors/error-message'
-import { buildWindowsAgentHookPostCommand } from '../agent-hooks/installation/commands/windows-agent-hook-post-command'
 import { writeHooksJson } from '../agent-hooks/installation/configuration/hooks-json-write'
+import {
+  buildSpooledJsonPost,
+  buildStatusHookScript,
+  type HookScriptTarget
+} from '../agent-hooks/installation/scripts/status-hook-script'
 import { writeManagedScript } from '../agent-hooks/installation/scripts/managed-hook-script-write'
 import { refreshManagedScriptIfPresent } from '../agent-hooks/installation/scripts/managed-hook-script-refresh'
-import { readTextFileRemote } from '../agent-hooks/installation/remote/hook-text-files-remote'
-import { writeHooksJsonRemote } from '../agent-hooks/installation/configuration/hooks-json-remote'
-import { writeManagedScriptRemote } from '../agent-hooks/installation/scripts/managed-script-write-remote'
 import {
-  buildPosixHookPayloadCapture,
-  buildPosixHookSpoolLines,
-  buildWindowsCmdPaneEarlyExitLine
-} from '../agent-hooks/installation/scripts/hook-stdin-contract'
-import { buildPosixAgentHookPostCommand } from '../agent-hooks/installation/scripts/hook-post-command'
+  editTextFileRemote,
+  readTextFileRemote
+} from '../agent-hooks/installation/remote/hook-text-files-remote'
+import { writeManagedScriptRemote } from '../agent-hooks/installation/scripts/managed-script-write-remote'
 import {
   applyZCodeManagedHooks,
   getZCodeAppCliSettingsPath,
@@ -41,36 +42,8 @@ import {
   type ZCodeConfigSource
 } from './hook-config-json'
 
-function getManagedScript(target: 'local' | 'posix' = 'local'): string {
-  if (target === 'local' && process.platform === 'win32') {
-    return [
-      '@echo off',
-      'setlocal DisableDelayedExpansion',
-      buildWindowsCmdPaneEarlyExitLine(),
-      buildWindowsAgentHookPostCommand('zcode'),
-      'exit /b 0',
-      ''
-    ].join('\r\n')
-  }
-
-  return [
-    '#!/bin/sh',
-    ...buildPosixHookPayloadCapture(),
-    ...buildPosixHookSpoolLines('zcode'),
-    // Refresh retained PTY endpoints at invocation; silence source races/parse errors so hooks fail open without polluting transcripts.
-    'if [ -n "$ORCA_AGENT_HOOK_ENDPOINT" ] && [ -r "$ORCA_AGENT_HOOK_ENDPOINT" ]; then',
-    '  . "$ORCA_AGENT_HOOK_ENDPOINT" 2>/dev/null || :',
-    'fi',
-    'if [ -z "$ORCA_AGENT_HOOK_PORT" ] || [ -z "$ORCA_AGENT_HOOK_TOKEN" ] || [ -z "$ORCA_PANE_KEY" ]; then',
-    '  spool_hook_event',
-    '  exit 0',
-    'fi',
-    ...buildPosixAgentHookPostCommand('zcode').map((line, index, lines) =>
-      index === lines.length - 1 ? `${line} >/dev/null 2>&1 || spool_hook_event` : line
-    ),
-    'exit 0',
-    ''
-  ].join('\n')
+function getManagedScript(target: HookScriptTarget = 'local'): string {
+  return buildStatusHookScript('zcode', target, { post: buildSpooledJsonPost('zcode') }, {})
 }
 
 function zcodeHookError(configPath: string, detail: string): AgentHookInstallStatus {
@@ -187,16 +160,32 @@ export class ZCodeHookService {
     if (files.some((file) => file.source)) {
       writeManagedScript(scriptPath, getManagedScript())
     }
+    let refused: AgentHookInstallStatus | undefined
     for (const { path, source } of files) {
       if (!source) {
         continue
       }
-      const nextConfig = applyZCodeManagedHooks(source.config, command, scriptFileName)
-      writeHooksJson(path, nextConfig, {
-        serialized: serializeZCodeConfig(source.text, nextConfig)
-      })
+      try {
+        const nextConfig = applyZCodeManagedHooks(source.config, command, scriptFileName)
+        writeHooksJson(path, nextConfig, {
+          serialized: serializeZCodeConfig(source.text, nextConfig)
+        })
+      } catch (error) {
+        const status = refusedHookInstall('zcode', path, error)
+        refused ??= status
+      }
     }
-    return this.getStatus()
+    const status = this.getStatus()
+    if (!refused) {
+      return status
+    }
+    const { configPath } = refused
+    const others = files.map((file) => file.path).filter((path) => path !== configPath)
+    return {
+      ...refused,
+      managedHooksPresent: status.managedHooksPresent,
+      ...(others.length > 0 ? { additionalConfigPaths: others } : {})
+    }
   }
 
   // SSH hook installation uses the remote POSIX contract.
@@ -226,17 +215,29 @@ export class ZCodeHookService {
       }
       const statuses: AgentHookInstallStatus[] = []
       for (const { path, source, readError } of files) {
+        const unusable = `Could not parse remote ZCode ${basename(path)}`
         if (!source) {
-          statuses.push(
-            zcodeHookError(path, readError ?? `Could not parse remote ZCode ${basename(path)}`)
-          )
+          statuses.push(zcodeHookError(path, readError ?? unusable))
           continue
         }
-        const nextConfig = applyZCodeManagedHooks(source.config, command, remoteScriptFileName)
-        await writeHooksJsonRemote(sftp, path, nextConfig, {
-          serialized: serializeZCodeConfig(source.text, nextConfig)
-        })
-        statuses.push(buildStatus(nextConfig, path, remoteScriptFileName))
+        const edited = await editTextFileRemote(sftp, path, async (text) => {
+          // Deleted meanwhile: a stub setting.json would pre-empt ZCode's own migration.
+          if (text === null && path !== remoteConfigPath) {
+            return { text: null, result: null }
+          }
+          const current = toZCodeConfigSource(text, `remote ZCode ${basename(path)}`)
+          if (!current) {
+            return { text: null, result: zcodeHookError(path, unusable) }
+          }
+          const nextConfig = applyZCodeManagedHooks(current.config, command, remoteScriptFileName)
+          return {
+            text: serializeZCodeConfig(current.text, nextConfig),
+            result: buildStatus(nextConfig, path, remoteScriptFileName)
+          }
+        }).catch((err: unknown) => zcodeHookError(path, errorMessage(err)))
+        if (edited) {
+          statuses.push(edited)
+        }
       }
       return combineHookFileStatuses(statuses)
     } catch (err) {

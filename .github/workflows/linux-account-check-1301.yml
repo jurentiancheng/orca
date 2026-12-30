@@ -1,0 +1,3614 @@
+name: Linux account check
+on:
+  push:
+    branches: [linux-account-check-1301]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ['k1 k3', 'k2', 'k4 k5-k7', 'k6-manual', 'k6-limit-chat']
+    steps:
+      - name: Verify packages and tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          timeout 120 sudo apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=2 update
+          timeout 300 sudo apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=2 install -y xvfb dbus sqlite3 vim python3-dbus python3-gi
+          v=1.4.328-hourly.202612301301
+          curl -fsSL --retry 2 "https://github.com/stablyai/orca-hourly/releases/download/v$v/orca-ide_${v}_amd64.deb" -o app.deb
+          echo "b54d49f5da5a44b11e55aad68005dc57addc1c939e92c65839de662f550c2b6c  app.deb" | sha256sum -c -
+          test "$(openssl dgst -binary -sha512 app.deb | base64 -w0)" = "OejnREsMnTV3aDQwOhSa9QQKG+Y62BfCGkhVAm1mYJXqOYHoItr2J3PIIlmfDm8bPWx0L0PxP9+3dmKLY5ZR9A=="
+          dpkg-deb -x app.deb pkg
+          dpkg-deb -f app.deb Version | tee evidence/version
+          test "$(cat evidence/version)" = "1.4.328~hourly.202612301301"
+          test -x pkg/opt/Orca/orca-ide
+          sha256sum app.deb > evidence/checksum
+          find pkg -name 'orca-terminal-host' -type f -exec sha256sum {} + | tee -a evidence/checksum
+          ldd pkg/opt/Orca/orca-ide | grep 'not found' || true
+          npm install --no-fund --no-audit --ignore-scripts playwright-core@1.66.1
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END'
+          #!/usr/bin/env node
+          import crypto from 'node:crypto'
+          import { execFileSync, spawn, spawnSync } from 'node:child_process'
+          import fs from 'node:fs'
+          import { createRequire } from 'node:module'
+          import path from 'node:path'
+
+          const require = createRequire(import.meta.url)
+
+          let casesFilter = []
+          for (let i = 2; i < process.argv.length; i += 1) {
+            if (process.argv[i] === '--cases') {
+              casesFilter = String(process.argv[++i] || '')
+                .split(/[,\s]+/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+            }
+          }
+
+          const WORKTREE = process.env.WORKTREE
+          const ELECTRON_BIN = process.env.ELECTRON_BIN
+          const EXPECTED_HOST_SHA = process.env.EXPECTED_HOST_SHA || ''
+          const HARNESS_DIR = process.env.HARNESS_DIR || path.dirname(new URL(import.meta.url).pathname)
+          const QA_ROOT = process.env.QA_ROOT
+          const OUT_DIR = process.env.OUT_DIR
+          const CDP_PORT = Number(process.env.CDP_PORT || 9400)
+          const SINK_PORT = Number(process.env.SINK_PORT || 9402)
+          const PW_CORE_PATH = process.env.PW_CORE_PATH || path.join(WORKTREE, 'node_modules', 'playwright-core')
+
+          if (!WORKTREE || !ELECTRON_BIN || !QA_ROOT || !OUT_DIR) {
+            console.error('Missing required env vars (WORKTREE, ELECTRON_BIN, QA_ROOT, OUT_DIR)')
+            process.exit(2)
+          }
+
+          const { chromium } = require(PW_CORE_PATH)
+
+          fs.mkdirSync(QA_ROOT, { recursive: true })
+          fs.mkdirSync(OUT_DIR, { recursive: true })
+
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+          const ts = () => new Date().toISOString().slice(11, 23)
+          const log = (msg) => {
+            const line = `[${ts()}] ${msg}`
+            fs.appendFileSync(path.join(OUT_DIR, 'driver.log'), `${line}\n`)
+            process.stderr.write(`${line}\n`)
+          }
+
+          const MODEL_GEM = { modelId: 'gemini-3-pro-m', name: 'Gemini 3 Pro M' }
+          const MODEL_3P = { modelId: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5' }
+          const ALL_MODELS = [MODEL_GEM, MODEL_3P]
+
+          const OTHER_AGENT_BINS = [
+            'acli', 'aider', 'amp', 'ante', 'antigravity', 'auggie', 'autohand', 'cbc',
+            'cline', 'cn', 'codebuddy', 'codebuff', 'command-code', 'copilot', 'crush',
+            'cursor-agent', 'devin', 'droid', 'dsh-tui', 'dst', 'freebuff', 'gemini',
+            'goose', 'grok', 'hermes', 'jcode', 'kilo', 'kimi', 'kimi-code', 'kiro-cli',
+            'mcode', 'mimo', 'mistral-vibe', 'muse', 'omp', 'openclaude', 'openclaw',
+            'opencode', 'opencode2', 'orca', 'orca-dev', 'orca-ide', 'pi', 'prime-agent',
+            'qoder', 'qodercli', 'qoderclicn', 'qodercn', 'qwen', 'reasonix', 'traecli',
+            'vibe', 'zcode'
+          ]
+
+          function sha256File(p) {
+            return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')
+          }
+
+          function b64u(obj) {
+            return Buffer.from(JSON.stringify(obj)).toString('base64url')
+          }
+
+          function makeAgyToken(tag, sub, gen = 1) {
+            const email = `${tag}@example.invalid`
+            const idToken = `${b64u({ alg: 'RS256', typ: 'JWT' })}.${b64u({
+              iss: 'https://accounts.example.invalid',
+              sub,
+              email,
+              email_verified: true,
+              aud: 'synthetic-client',
+              exp: 4102444800
+            })}.synthetic_sig`
+            return JSON.stringify({
+              auth_method: 'consumer',
+              unified: false,
+              email,
+              token: {
+                access_token: `at-acct-${tag}-g${gen}`,
+                refresh_token: `rt-acct-${tag}-g${gen}`,
+                expiry: '2030-01-01T00:00:00Z',
+                token_type: 'Bearer'
+              },
+              id_token: idToken
+            })
+          }
+
+          function makeFakeCodexJwt(email, sub, provId) {
+            const now = Math.floor(Date.now() / 1000)
+            const payload = {
+              email,
+              email_verified: true,
+              sub,
+              iat: now - 60,
+              exp: now + 30 * 86400,
+              'https://api.openai.com/auth': {
+                chatgpt_account_id: provId,
+                chatgpt_plan_type: 'plus',
+                chatgpt_user_id: sub,
+                user_id: sub
+              },
+              'https://api.openai.com/profile': { email, email_verified: true }
+            }
+            return `${b64u({ alg: 'none', typ: 'JWT' })}.${b64u(payload)}.synthetic_sig`
+          }
+
+          function readJsonl(filePath) {
+            if (!fs.existsSync(filePath)) return []
+            return fs
+              .readFileSync(filePath, 'utf8')
+              .split('\n')
+              .filter(Boolean)
+              .map((l) => {
+                try {
+                  return JSON.parse(l)
+                } catch {
+                  return { raw: l }
+                }
+              })
+          }
+
+          function sqliteQueryJson(dbPath, sql) {
+            if (!fs.existsSync(dbPath)) return []
+            const res = spawnSync('sqlite3', ['-readonly', '-json', dbPath, sql], { encoding: 'utf8', timeout: 10_000 })
+            if (res.status !== 0 || !res.stdout.trim()) return []
+            try {
+              return JSON.parse(res.stdout)
+            } catch {
+              return []
+            }
+          }
+
+          class CaseEnv {
+            constructor(name, opts = {}) {
+              this.name = name
+              this.opts = opts
+              this.runDir = path.join(QA_ROOT, 'runs', `${name}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
+              fs.mkdirSync(this.runDir, { recursive: true })
+              this.runDir = fs.realpathSync(this.runDir)
+              this.homeDir = path.join(this.runDir, 'home')
+              this.userData = path.join(this.runDir, 'userData')
+              this.repoDir = path.join(this.runDir, 'repo')
+              this.binDir = path.join(this.runDir, 'bin')
+              this.wsDir = path.join(this.runDir, 'workspaces')
+              this.tmpDir = path.join(this.runDir, 'tmp')
+              this.runtimeDir = path.join(this.runDir, 'runtime')
+              this.pidfile = path.join(this.runDir, 'app.pid')
+              this.agyLogPath = path.join(this.runDir, 'agy-events.jsonl')
+              this.codexLogPath = path.join(this.runDir, 'codex-events.jsonl')
+              this.claudeLogPath = path.join(this.runDir, 'claude-events.jsonl')
+              this.scenarioPath = path.join(this.runDir, 'agy-scenario.json')
+              this.sinkLogPath = path.join(this.runDir, 'sink.log')
+              this.dbusAddress = `unix:path=${path.join(this.runtimeDir, 'bus')}`
+              this.dbusProc = null
+              this.mockProc = null
+              this.xvfbProc = null
+              this.sinkProc = null
+              this.display = null
+              this.browser = null
+              this.page = null
+              this.cdp = null
+              this.child = null
+              this.envForLaunch = null
+              this.standinProof = null
+              this.busProof = null
+              this.hostProofs = []
+              this.appVersions = []
+            }
+
+            prepareFiles(extraSettings = {}) {
+              for (const d of [
+                this.homeDir,
+                path.join(this.homeDir, '.gemini', 'antigravity-cli', 'cache'),
+                path.join(this.homeDir, '.codex'),
+                path.join(this.homeDir, '.claude'),
+                path.join(this.homeDir, '.config'),
+                path.join(this.homeDir, '.local', 'share'),
+                path.join(this.homeDir, '.local', 'state'),
+                path.join(this.homeDir, '.cache'),
+                this.userData,
+                this.repoDir,
+                this.binDir,
+                this.wsDir,
+                this.tmpDir,
+                this.runtimeDir
+              ]) {
+                fs.mkdirSync(d, { recursive: true })
+              }
+              for (const d of [this.homeDir, this.runtimeDir, this.userData, path.join(this.homeDir, '.gemini')]) {
+                fs.chmodSync(d, 0o700)
+              }
+
+              fs.writeFileSync(path.join(this.homeDir, '.bashrc'), 'export PS1="$ "\n')
+              fs.writeFileSync(path.join(this.homeDir, '.profile'), 'export PS1="$ "\n')
+              fs.writeFileSync(path.join(this.homeDir, '.gemini', 'antigravity-cli', 'cache', 'antigravity-keyring-unavailable'), '')
+
+              // Stand-ins first in PATH
+              const standins = [
+                ['agy', 'standin-agy.mjs'],
+                ['codex', 'standin-codex.mjs'],
+                ['claude', 'standin-claude.mjs']
+              ]
+              const expectedShas = {}
+              for (const [binName, srcName] of standins) {
+                const dst = path.join(this.binDir, binName)
+                fs.copyFileSync(path.join(HARNESS_DIR, srcName), dst)
+                fs.chmodSync(dst, 0o700)
+                expectedShas[binName] = sha256File(dst)
+              }
+              for (const other of OTHER_AGENT_BINS) {
+                const p = path.join(this.binDir, other)
+                if (!fs.existsSync(p)) {
+                  fs.writeFileSync(p, '#!/bin/sh\nexit 127\n', { mode: 0o700 })
+                }
+              }
+
+              // Prove stand-ins resolve first in PATH before anything starts.
+              const testPath = `${this.binDir}:${path.dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`
+              const resolved = {}
+              for (const [binName] of standins) {
+                const whichRes = spawnSync('/bin/sh', ['-c', `command -v ${binName}`], {
+                  env: { PATH: testPath },
+                  encoding: 'utf8'
+                })
+                const actualPath = (whichRes.stdout || '').trim()
+                const expectedPath = path.join(this.binDir, binName)
+                if (actualPath !== expectedPath) {
+                  throw new Error(`Stand-in ${binName} did not resolve first in PATH: got ${actualPath}, want ${expectedPath}`)
+                }
+                const actualSha = sha256File(actualPath)
+                if (actualSha !== expectedShas[binName]) {
+                  throw new Error(`Stand-in ${binName} SHA mismatch`)
+                }
+                resolved[binName] = { path: path.relative(this.runDir, actualPath), sha256: actualSha }
+              }
+              this.standinProof = resolved
+
+              // Throwaway git repo
+              fs.writeFileSync(path.join(this.repoDir, 'README.md'), '# Sample Repo\n\nSynthetic workspace.\n')
+              execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: this.repoDir })
+              execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: this.repoDir })
+              execFileSync('git', ['config', 'user.email', 'user@example.invalid'], { cwd: this.repoDir })
+              execFileSync('git', ['add', 'README.md'], { cwd: this.repoDir })
+              execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: this.repoDir })
+
+              // Seed synthetic Codex accounts if requested
+              const nowMs = Date.now()
+              const codexConfig = `model = "gpt-5.4"\ncli_auth_credentials_store = "file"\ncheck_for_update_on_startup = false\n[projects.${JSON.stringify(this.repoDir)}]\ntrust_level = "trusted"\n`
+              fs.writeFileSync(path.join(this.homeDir, '.codex', 'config.toml'), codexConfig)
+              const sysJwt = makeFakeCodexJwt('codex-sys@example.invalid', 'user_sys', 'acct_system')
+              fs.writeFileSync(
+                path.join(this.homeDir, '.codex', 'auth.json'),
+                JSON.stringify({ auth_mode: 'chatgpt', OPENAI_API_KEY: null, tokens: { id_token: sysJwt, access_token: sysJwt, refresh_token: 'rt-sys', account_id: 'acct_system' }, last_refresh: new Date().toISOString() }, null, 2),
+                { mode: 0o600 }
+              )
+
+              let codexManagedAccounts = []
+              let activeCodexManagedAccountId = null
+              if (this.opts.seedCodex) {
+                const defs = [
+                  { id: 'codex-acct-a', email: 'codex-a@example.invalid', provId: 'acct_a' },
+                  { id: 'codex-acct-b', email: 'codex-b@example.invalid', provId: 'acct_b' }
+                ]
+                codexManagedAccounts = defs.map((d, i) => {
+                  const managedHomePath = path.join(this.userData, 'codex-accounts', d.id, 'home')
+                  fs.mkdirSync(managedHomePath, { recursive: true })
+                  fs.writeFileSync(path.join(managedHomePath, '.orca-managed-home'), `${d.id}\n`)
+                  const jwt = makeFakeCodexJwt(d.email, `user_${d.id}`, d.provId)
+                  fs.writeFileSync(
+                    path.join(managedHomePath, 'auth.json'),
+                    JSON.stringify({ auth_mode: 'chatgpt', OPENAI_API_KEY: null, tokens: { id_token: jwt, access_token: jwt, refresh_token: `rt-${d.id}`, account_id: d.provId }, last_refresh: new Date().toISOString() }, null, 2),
+                    { mode: 0o600 }
+                  )
+                  fs.writeFileSync(path.join(managedHomePath, 'config.toml'), codexConfig)
+                  return {
+                    id: d.id,
+                    email: d.email,
+                    displayName: d.email,
+                    managedHomePath,
+                    managedHomeRuntime: 'host',
+                    providerAccountId: d.provId,
+                    workspaceAccountId: d.provId,
+                    workspaceLabel: 'Plus',
+                    chatgptUser: { id: `user_${d.id}` },
+                    createdAt: nowMs - 120_000 + i,
+                    updatedAt: nowMs - 120_000 + i,
+                    lastAuthenticatedAt: nowMs - 120_000 + i
+                  }
+                })
+                activeCodexManagedAccountId = codexManagedAccounts[0].id
+              }
+
+              // Seed synthetic Claude accounts if requested
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END'
+              let claudeManagedAccounts = []
+              let activeClaudeManagedAccountId = null
+              if (this.opts.seedClaude) {
+                const cDefs = [
+                  { id: 'claude-acct-a', email: 'claude-a@example.invalid', uuid: 'c-user-a', org: 'c-org-a' },
+                  { id: 'claude-acct-b', email: 'claude-b@example.invalid', uuid: 'c-user-b', org: 'c-org-b' }
+                ]
+                claudeManagedAccounts = cDefs.map((d, i) => {
+                  const managedAuthPath = path.join(this.userData, 'claude-accounts', d.id)
+                  fs.mkdirSync(managedAuthPath, { recursive: true })
+                  fs.writeFileSync(
+                    path.join(managedAuthPath, '.claude.json'),
+                    JSON.stringify({ oauthAccount: { emailAddress: d.email, accountUuid: d.uuid, organizationUuid: d.org }, numStartups: 1 }, null, 2),
+                    { mode: 0o600 }
+                  )
+                  fs.writeFileSync(
+                    path.join(managedAuthPath, '.credentials.json'),
+                    JSON.stringify({ claudeAiOauth: { accessToken: `tok-${d.id}`, refreshToken: `rt-${d.id}`, expiresAt: nowMs + 30 * 86400_000 } }, null, 2),
+                    { mode: 0o600 }
+                  )
+                  return {
+                    id: d.id,
+                    email: d.email,
+                    managedAuthPath,
+                    managedAuthRuntime: 'host',
+                    authMethod: 'subscription-oauth',
+                    organizationUuid: d.org,
+                    organizationName: 'Test Org',
+                    claudeUser: { id: d.uuid, organizationUuid: d.org },
+                    createdAt: nowMs - 120_000 + i,
+                    updatedAt: nowMs - 120_000 + i,
+                    lastAuthenticatedAt: nowMs - 120_000 + i
+                  }
+                })
+                activeClaudeManagedAccountId = claudeManagedAccounts[0].id
+              }
+
+              const surface = this.opts.surface || 'terminal'
+              const nativeChat = this.opts.nativeChat ?? (surface === 'chat')
+              const settings = {
+                workspaceDir: this.wsDir,
+                agentDefaultSurface: surface,
+                agentStatusHooksEnabled: true,
+                claudeOAuthUsageEnabled: false,
+                codexShareHistoryAcrossAccounts: true,
+                automaticAccountSwitching: this.opts.automaticAccountSwitching ?? true,
+                nativeChatAutoContinueAfterUsageLimit: true,
+                nativeChatAutoContinueAfterUsageLimitDefaultedOn: true,
+                automaticUpdateMode: 'off',
+                automaticUpdates: false,
+                checkAgentCliUpdates: false,
+                nativeChatInheritShellEnvironment: false,
+                nativeChatProviders: { claude: false, codex: false, antigravity: nativeChat },
+                statusBarUsageMode: 'verbose',
+                usagePercentageDisplay: 'used',
+                telemetry: {
+                  optedIn: false,
+                  installId: '00000000-0000-4000-8000-000000000000',
+                  existedBeforeTelemetryRelease: false
+                },
+                automaticAccountSwitchFloors: {
+                  codex: nowMs - 60_000,
+                  claude: nowMs - 60_000,
+                  antigravity: nowMs - 60_000
+                },
+                ...(codexManagedAccounts.length
+                  ? {
+                      codexManagedAccounts,
+                      activeCodexManagedAccountId,
+                      activeCodexManagedAccountIdsByRuntime: { host: activeCodexManagedAccountId, wsl: {} },
+                      providerAccountOrder: { codex: codexManagedAccounts.map((a) => a.id) }
+                    }
+                  : {}),
+                ...(claudeManagedAccounts.length
+                  ? {
+                      claudeManagedAccounts,
+                      activeClaudeManagedAccountId,
+                      activeClaudeManagedAccountIdsByRuntime: { host: activeClaudeManagedAccountId, wsl: {} }
+                    }
+                  : {}),
+                ...extraSettings
+              }
+
+              const orcaData = {
+                settings,
+                onboarding: { flowVersion: 4, closedAt: 1, outcome: 'completed', lastCompletedStep: 5 },
+                ui: {
+                  contextualToursAutoEligible: false,
+                  usagePercentageDisplayChangeNoticeDismissed: true,
+                  statusBarUsageMode: 'verbose',
+                  usagePercentageDisplay: 'used',
+                  statusBarUsageCompactNoticeDismissed: true
+                }
+              }
+              fs.writeFileSync(path.join(this.userData, 'orca-data.json'), JSON.stringify(orcaData, null, 2))
+              fs.writeFileSync(path.join(this.userData, 'settings.json'), JSON.stringify(settings, null, 2))
+            }
+
+            async startInfra() {
+              if (this.dbusProc && this.mockProc && this.xvfbProc && this.sinkProc) return
+              const busConfPath = path.join(HARNESS_DIR, 'bus.conf')
+              const busConfText = fs.readFileSync(busConfPath, 'utf8')
+              if (/servicedir|<include/i.test(busConfText)) {
+                throw new Error('bus.conf must not include system service directories')
+              }
+
+              // Set HOME, XDG folders and session variables BEFORE starting the private session bus.
+              const busEnv = {
+                PATH: '/usr/bin:/bin',
+                HOME: this.homeDir,
+                USERPROFILE: this.homeDir,
+                XDG_CONFIG_HOME: path.join(this.homeDir, '.config'),
+                XDG_DATA_HOME: path.join(this.homeDir, '.local', 'share'),
+                XDG_STATE_HOME: path.join(this.homeDir, '.local', 'state'),
+                XDG_CACHE_HOME: path.join(this.homeDir, '.cache'),
+                XDG_RUNTIME_DIR: this.runtimeDir,
+                DBUS_SESSION_BUS_ADDRESS: this.dbusAddress
+              }
+              const dbusLogFd = fs.openSync(path.join(this.runDir, 'dbus.log'), 'a')
+              this.dbusProc = spawn(
+                'dbus-daemon',
+                [`--config-file=${busConfPath}`, '--nofork', `--address=${this.dbusAddress}`],
+                { env: busEnv, stdio: ['ignore', dbusLogFd, dbusLogFd] }
+              )
+              fs.closeSync(dbusLogFd)
+
+              const busSock = path.join(this.runtimeDir, 'bus')
+              for (let i = 0; i < 60 && !fs.existsSync(busSock); i++) await sleep(100)
+              if (!fs.existsSync(busSock)) throw new Error('Private D-Bus socket did not appear')
+
+              const mockLogFd = fs.openSync(path.join(this.runDir, 'mock-secrets.log'), 'a')
+              this.mockProc = spawn('python3', [path.join(HARNESS_DIR, 'mock.py')], {
+                env: busEnv,
+                stdio: ['ignore', mockLogFd, mockLogFd]
+              })
+              fs.closeSync(mockLogFd)
+
+              // Prove private bus + in-memory secret service with busctl.
+              let busOut = ''
+              let busOk = false
+              for (let i = 0; i < 50; i++) {
+                const check = spawnSync('busctl', [`--address=${this.dbusAddress}`, '--no-pager', '--no-legend', 'list'], {
+                  env: busEnv,
+                  encoding: 'utf8',
+                  timeout: 5000
+                })
+                busOut = (check.stdout || '').trim()
+                const lines = busOut.split('\n').filter(Boolean)
+                const hasDbus = lines.some((l) => {
+                  const cols = l.trim().split(/\s+/)
+                  return cols[0] === 'org.freedesktop.DBus' && Number(cols[1]) === this.dbusProc.pid
+                })
+                const hasSecrets = lines.some((l) => {
+                  const cols = l.trim().split(/\s+/)
+                  return cols[0] === 'org.freedesktop.secrets' && Number(cols[1]) === this.mockProc.pid
+                })
+                if (check.status === 0 && hasDbus && hasSecrets) {
+                  busOk = true
+                  break
+                }
+                await sleep(120)
+              }
+              if (!busOk) {
+                const mockErr = fs.existsSync(path.join(this.runDir, 'mock-secrets.log'))
+                  ? fs.readFileSync(path.join(this.runDir, 'mock-secrets.log'), 'utf8')
+                  : ''
+                throw new Error(`busctl verification failed: out=${busOut} mockLog=${mockErr}`)
+              }
+              this.busProof = {
+                address: path.relative(this.runDir, busSock),
+                dbusPid: this.dbusProc.pid,
+                secretsPid: this.mockProc.pid,
+                lines: busOut.split('\n').filter(Boolean)
+              }
+              fs.appendFileSync(
+                path.join(OUT_DIR, 'bus.log'),
+                `[${this.name}] dbusPid=${this.dbusProc.pid} secretsPid=${this.mockProc.pid} lines=${this.busProof.lines.length}\n${busOut}\n`
+              )
+
+              // Private Xvfb
+              const dispFile = path.join(this.runDir, 'xvfb.display')
+              const dispFd = fs.openSync(dispFile, 'w')
+              const xvfbErrFd = fs.openSync(path.join(this.runDir, 'xvfb.log'), 'a')
+              this.xvfbProc = spawn('Xvfb', ['-screen', '0', '1440x960x24', '-nolisten', 'tcp', '-displayfd', '3'], {
+                stdio: ['ignore', 'ignore', xvfbErrFd, dispFd]
+              })
+              fs.closeSync(dispFd)
+              fs.closeSync(xvfbErrFd)
+              let dispNum = ''
+              for (let i = 0; i < 80; i++) {
+                if (fs.existsSync(dispFile)) {
+                  const s = fs.readFileSync(dispFile, 'utf8').trim()
+                  if (/^\d+$/.test(s)) {
+                    dispNum = s
+                    break
+                  }
+                }
+                await sleep(100)
+              }
+              if (!dispNum) throw new Error('Xvfb failed to report display number')
+              this.display = `:${dispNum}`
+
+              this.sinkProc = spawn(process.execPath, [path.join(HARNESS_DIR, 'sink-proxy.mjs'), String(SINK_PORT), this.sinkLogPath], {
+                stdio: ['ignore', 'ignore', 'ignore']
+              })
+              await sleep(300)
+            }
+
+            writeAgyToken(tag, sub, gen = 1) {
+              const dir = path.join(this.homeDir, '.gemini', 'antigravity-cli')
+              fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+              fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), makeAgyToken(tag, sub, gen), { mode: 0o600 })
+              const instPath = path.join(dir, 'installation_id')
+              if (!fs.existsSync(instPath)) {
+                fs.writeFileSync(instPath, '00000000-0000-4000-8000-000000000001\n', { mode: 0o600 })
+              }
+            }
+
+            readAgyTokenDisk() {
+              const p = path.join(this.homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+              if (!fs.existsSync(p)) return null
+              try {
+                return JSON.parse(fs.readFileSync(p, 'utf8'))
+              } catch {
+                return null
+              }
+            }
+
+            writeScenario(sc) {
+              fs.writeFileSync(this.scenarioPath, JSON.stringify(sc, null, 2))
+            }
+
+            readAgyEvents() {
+              return readJsonl(this.agyLogPath)
+            }
+
+            readCodexEvents() {
+              return readJsonl(this.codexLogPath)
+            }
+
+            readClaudeEvents() {
+              return readJsonl(this.claudeLogPath)
+            }
+
+            isInfraPid(pid) {
+              return (
+                pid === process.pid ||
+                (this.dbusProc && pid === this.dbusProc.pid) ||
+                (this.mockProc && pid === this.mockProc.pid) ||
+                (this.xvfbProc && pid === this.xvfbProc.pid) ||
+                (this.sinkProc && pid === this.sinkProc.pid)
+              )
+            }
+
+            listMyProcs() {
+              const out = execFileSync('ps', ['-eo', 'pid=,ppid=,pgid=,stat=,comm=,args='], {
+                encoding: 'utf8',
+                maxBuffer: 16 * 1024 * 1024
+              })
+              const rows = []
+              const byPid = new Map()
+              for (const line of out.split('\n')) {
+                const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/.exec(line)
+                if (!m) continue
+                const row = { pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), stat: m[4], comm: m[5], args: m[6] }
+                rows.push(row)
+                byPid.set(row.pid, row)
+              }
+              const roots = new Set()
+              if (this.child?.pid && byPid.has(this.child.pid)) roots.add(this.child.pid)
+              for (const r of rows) {
+                if (this.isInfraPid(r.pid)) continue
+                if (r.args.includes(this.userData) || r.args.includes(`${this.runDir}/`)) {
+                  roots.add(r.pid)
+                }
+              }
+              const mine = []
+              for (const r of rows) {
+                if (r.stat.startsWith('Z') || this.isInfraPid(r.pid)) continue
+                let cur = r
+                for (let hop = 0; hop < 16 && cur; hop++) {
+                  if (roots.has(cur.pid)) {
+                    mine.push(r)
+                    break
+                  }
+                  cur = byPid.get(cur.ppid)
+                }
+              }
+              return mine
+            }
+
+            inspectHosts() {
+              return this.listMyProcs()
+                .filter((p) => p.args.includes('orca-terminal-host'))
+                .map((p) => {
+                  let exe = null
+                  let sha = null
+                  try {
+                    exe = fs.readlinkSync(`/proc/${p.pid}/exe`)
+                    sha = execFileSync('sha256sum', [`/proc/${p.pid}/exe`], { encoding: 'utf8' }).split(' ')[0]
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END'
+                  } catch {}
+                  return { pid: p.pid, exe: exe ? path.basename(exe) : null, sha, matchesExpected: !EXPECTED_HOST_SHA || sha === EXPECTED_HOST_SHA }
+                })
+            }
+
+            async waitForCdp(timeoutMs = 45_000) {
+              const dead = Date.now() + timeoutMs
+              while (Date.now() < dead) {
+                try {
+                  const r = await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`, { signal: AbortSignal.timeout(2000) })
+                  if (r.ok) return await r.json()
+                } catch {}
+                await sleep(300)
+              }
+              throw new Error(`CDP port ${CDP_PORT} did not become ready`)
+            }
+
+            async launch(label = 'boot1') {
+              await this.startInfra()
+              const appLog = path.join(this.runDir, `app-${label}.log`)
+              const env = {
+                PATH: `${this.binDir}:${path.dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`,
+                HOME: this.homeDir,
+                USERPROFILE: this.homeDir,
+                USER: 'testuser',
+                SHELL: '/bin/bash',
+                LANG: 'C.UTF-8',
+                TERM: 'xterm-256color',
+                TMPDIR: this.tmpDir,
+                DISPLAY: this.display,
+                XDG_SESSION_TYPE: 'x11',
+                GDK_BACKEND: 'x11',
+                ELECTRON_OZONE_PLATFORM_HINT: 'x11',
+                OZONE_PLATFORM: 'x11',
+                XDG_CONFIG_HOME: path.join(this.homeDir, '.config'),
+                XDG_DATA_HOME: path.join(this.homeDir, '.local', 'share'),
+                XDG_STATE_HOME: path.join(this.homeDir, '.local', 'state'),
+                XDG_CACHE_HOME: path.join(this.homeDir, '.cache'),
+                XDG_RUNTIME_DIR: this.runtimeDir,
+                DBUS_SESSION_BUS_ADDRESS: this.dbusAddress,
+                DBUS_SYSTEM_BUS_ADDRESS: `unix:path=${path.join(this.runtimeDir, 'no-system')}`,
+                CLAUDE_CONFIG_DIR: path.join(this.homeDir, '.claude'),
+                CODEX_HOME: path.join(this.homeDir, '.codex'),
+                ORCA_BACKGROUND_LAUNCH: '1',
+                ORCA_DISABLE_MACOS_LOGIN_SHELL: '1',
+                ORCA_E2E_USER_DATA_DIR: this.userData,
+                ORCA_E2E_HOME_DIR: this.homeDir,
+                AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+                AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+                CHECK_AGY_LOG: this.agyLogPath,
+                CHECK_AGY_SCENARIO: this.scenarioPath,
+                CHECK_CODEX_LOG: this.codexLogPath,
+                CHECK_CLAUDE_LOG: this.claudeLogPath,
+                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+                DISABLE_AUTOUPDATER: '1',
+                DO_NOT_TRACK: '1',
+                HTTP_PROXY: `http://127.0.0.1:${SINK_PORT}`,
+                HTTPS_PROXY: `http://127.0.0.1:${SINK_PORT}`,
+                NO_PROXY: '127.0.0.1,localhost',
+                NODE_USE_ENV_PROXY: '1',
+                GIT_CONFIG_GLOBAL: '/dev/null',
+                GIT_CONFIG_NOSYSTEM: '1',
+                BROWSER: '/usr/bin/false'
+              }
+              this.envForLaunch = env
+
+              const fd = fs.openSync(appLog, 'a')
+              this.child = spawn(
+                ELECTRON_BIN,
+                [
+                  `--user-data-dir=${this.userData}`,
+                  `--remote-debugging-port=${CDP_PORT}`,
+                  '--remote-debugging-address=127.0.0.1',
+                  '--ozone-platform=x11',
+                  '--no-sandbox',
+                  '--disable-gpu',
+                  '--disable-dev-shm-usage',
+                  '--password-store=gnome-libsecret',
+                  '--use-mock-keychain',
+                  '--disable-background-networking',
+                  '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
+                  `--proxy-server=http://127.0.0.1:${SINK_PORT}`,
+                  '--proxy-bypass-list=localhost,127.0.0.1'
+                ],
+                { env, stdio: ['ignore', fd, fd] }
+              )
+              fs.closeSync(fd)
+              fs.writeFileSync(this.pidfile, `pid=${this.child.pid}\n`)
+              this.child.on('exit', (code, signal) => log(`[${this.name}:${label}] app exit code=${code} signal=${signal}`))
+
+              await this.waitForCdp(45_000)
+              this.browser = await chromium.connectOverCDP(`http://127.0.0.1:${CDP_PORT}`, { timeout: 25_000 })
+              let page = null
+              const dead = Date.now() + 35_000
+              while (Date.now() < dead && !page) {
+                for (const ctx of this.browser.contexts()) {
+                  for (const p of ctx.pages()) {
+                    try {
+                      if (await p.evaluate(() => Boolean(window.api?.runtime?.call && window.api?.pty && window.api?.repos))) {
+                        page = p
+                        break
+                      }
+                    } catch {}
+                  }
+                  if (page) break
+                }
+                if (!page) await sleep(300)
+              }
+              if (!page) throw new Error(`Renderer page not ready (${this.name}:${label})`)
+              this.page = page
+              await page.setViewportSize({ width: 1280, height: 800 })
+              this.cdp = await page.context().newCDPSession(page)
+              await sleep(1500)
+              const version = await page.evaluate(() => window.api?.updater?.getVersion?.()).catch(() => null)
+              const hosts = this.inspectHosts()
+              this.appVersions.push({ label, version })
+              this.hostProofs.push({ label, hosts })
+              log(`[${this.name}:${label}] version=${version} hosts=${JSON.stringify(hosts)}`)
+              await this.installToastRecorder()
+              await this.dismissPopups()
+              return { browser: this.browser, page: this.page }
+            }
+
+            async stopGraceful() {
+              if (!this.child || this.child.exitCode !== null || this.child.signalCode) return { graceful: false }
+              if (!this.browser) return { graceful: false }
+              const session = await this.browser.newBrowserCDPSession()
+              await session.send('Browser.close').catch(() => {})
+              for (let i = 0; i < 300 && this.child.exitCode === null && !this.child.signalCode; i++) await sleep(100)
+              this.browser = null
+              this.page = null
+              this.cdp = null
+              const graceful = this.child.exitCode === 0
+              await sleep(600)
+              for (const p of this.listMyProcs()) {
+                try {
+                  process.kill(p.pid, 'SIGKILL')
+                } catch {}
+              }
+              for (let i = 0; i < 40 && this.listMyProcs().length > 0; i++) await sleep(150)
+              log(`[${this.name}] stopGraceful graceful=${graceful} remaining=${this.listMyProcs().length}`)
+              return { graceful, exitCode: this.child.exitCode }
+            }
+
+            async cleanup() {
+              try {
+                await this.stopGraceful()
+              } catch {}
+              for (const [src, suffix] of [
+                [this.agyLogPath, 'agy-events.jsonl'],
+                [this.codexLogPath, 'codex-events.jsonl'],
+                [this.claudeLogPath, 'claude-events.jsonl'],
+                [this.sinkLogPath, 'sink.log']
+              ]) {
+                if (fs.existsSync(src)) fs.copyFileSync(src, path.join(OUT_DIR, `${this.name}-${suffix}`))
+              }
+              for (const p of this.listMyProcs()) {
+                try {
+                  process.kill(p.pid, 'SIGKILL')
+                } catch {}
+              }
+              for (const child of [this.sinkProc, this.xvfbProc, this.mockProc, this.dbusProc]) {
+                if (child && !child.killed) {
+                  try {
+                    child.kill('SIGTERM')
+                  } catch {}
+                }
+              }
+              this.sinkProc = null
+              this.xvfbProc = null
+              this.mockProc = null
+              this.dbusProc = null
+            }
+
+            checkSinkClean() {
+              if (!fs.existsSync(this.sinkLogPath)) return { clean: true, blocked: 0 }
+              const lines = fs.readFileSync(this.sinkLogPath, 'utf8').split('\n').filter(Boolean)
+              const unexpected = lines.filter((l) => !/LISTENING|HTTP |CONNECT /.test(l))
+              const blocked = lines.filter((l) => /HTTP |CONNECT /.test(l))
+              return { clean: unexpected.length === 0, blocked: blocked.length, total: lines.length }
+            }
+
+            async installToastRecorder() {
+              await this.page.evaluate(() => {
+                if (window.__chkToastObs) {
+                  try { window.__chkToastObs.disconnect() } catch {}
+                }
+                window.__chkToasts = []
+                const seen = new WeakSet()
+                const rec = () => {
+                  for (const el of document.querySelectorAll('[data-sonner-toast]')) {
+                    const text = (el.textContent || '').replace(/\s+/g, ' ').trim()
+                    if (!text || seen.has(el)) continue
+                    seen.add(el)
+                    window.__chkToasts.push({ at: Date.now(), text })
+                  }
+                }
+                rec()
+                const obs = new MutationObserver(rec)
+                obs.observe(document.body, { childList: true, subtree: true, characterData: true })
+                window.__chkToastObs = obs
+              })
+            }
+
+            async readToasts() {
+              return await this.page
+                .evaluate(() => {
+                  const live = [...document.querySelectorAll('[data-sonner-toast]')].map((el) =>
+                    (el.textContent || '').replace(/\s+/g, ' ').trim()
+                  )
+                  return { recorded: (window.__chkToasts || []).map((t) => t.text), live }
+                })
+                .catch(() => ({ recorded: [], live: [] }))
+            }
+
+            async dismissPopups() {
+              for (let r = 0; r < 4; r++) {
+                const clicked = await this.page
+                  .evaluate(() => {
+                    let c = 0
+                    for (const b of document.querySelectorAll('button')) {
+                      const t = (b.textContent || '').trim()
+                      const rect = b.getBoundingClientRect()
+                      if (rect.width <= 0 || rect.height <= 0) continue
+                      if (/^(Keep Minimal|Stay in terminal|Got it|Dismiss|Skip|Not now|Later|No thanks|Skip tour)$/i.test(t)) {
+                        b.click()
+                        c++
+                      }
+                    }
+                    return c
+                  })
+                  .catch(() => 0)
+                if (!clicked) break
+                await sleep(250)
+              }
+            }
+
+            async rpc(method, params = {}, withOrch = false) {
+              const payload = {
+                method,
+                params,
+                ...(withOrch ? { orchestration: { contractVersion: 1, requestId: crypto.randomUUID() } } : {})
+              }
+              const resp = await this.page.evaluate((a) => window.api.runtime.call(a), payload)
+              if (!resp || resp.ok === false) throw new Error(`RPC ${method} failed: ${JSON.stringify(resp)}`)
+              return resp.result ?? resp.data ?? resp
+            }
+
+            async addRepo() {
+              await this.page.evaluate((p) => window.api.repos.add({ path: p, kind: 'git' }), this.repoDir)
+              await sleep(1000)
+            }
+
+            async seedAntigravityAccounts(initialSelect = 'a') {
+              const defs = [
+                { tag: 'a', sub: '1001', name: 'Account A' },
+                { tag: 'b', sub: '1002', name: 'Account B' },
+                { tag: 'c', sub: '1003', name: 'Account C' }
+              ]
+              const ids = {}
+              for (const d of defs) {
+                this.writeAgyToken(d.tag, d.sub, 1)
+                const added = await this.rpc('accounts.antigravityAddCurrent', { runtime: 'host' })
+                const found = (added.accounts || []).find((a) => a.subject === d.sub)
+                if (!found) throw new Error(`Failed to add ${d.name}`)
+                ids[d.tag] = found.id
+                await this.rpc('accounts.antigravityRename', { target: { runtime: 'host' }, accountId: found.id, displayName: d.name })
+              }
+              await this.rpc('accounts.antigravityReorder', { target: { runtime: 'host' }, accountIds: defs.map((d) => ids[d.tag]) })
+              await this.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids[initialSelect], runningSessions: 'keep' })
+              await sleep(500)
+              return ids
+            }
+
+            async ptys() {
+              return await this.page.evaluate(() => window.api.pty.listSessions())
+            }
+
+            async ptyWrite(ptyId, text) {
+              await this.page.evaluate(({ id, t }) => window.api.pty.write(id, t, 'driving'), { id: ptyId, t: text })
+            }
+
+            async getScreenText(ptyId) {
+              return await this.page.evaluate(async (id) => {
+                try {
+                  const s = await window.api.pty.getMainBufferSnapshot(id)
+                  const raw =
+                    typeof s === 'string'
+                      ? s
+                      : [s?.data, s?.frameRestoreAnsi, s?.scrollbackAnsi, s?.snapshotAnsi, s?.text]
+                          .filter((v) => typeof v === 'string' && v.length > 0)
+                          .join('\n')
+                  return raw
+                    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+                    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+                    .replace(/\x1b[@-Z\\-_]/g, '')
+                } catch {
+                  return ''
+                }
+              }, ptyId)
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END'
+            }
+
+            async waitScreen(ptyId, regex, timeoutMs = 20_000) {
+              const dead = Date.now() + timeoutMs
+              let last = ''
+              while (Date.now() < dead) {
+                last = await this.getScreenText(ptyId)
+                if (regex.test(last)) return { matched: true, text: last }
+                await sleep(200)
+              }
+              return { matched: false, text: last }
+            }
+
+            async waitAgyEvent(pred, timeoutMs = 45_000, fromIdx = 0, desc = 'agy event') {
+              const dead = Date.now() + timeoutMs
+              while (Date.now() < dead) {
+                const evs = this.readAgyEvents()
+                for (let i = fromIdx; i < evs.length; i++) {
+                  if (pred(evs[i])) return { hit: evs[i], index: i, events: evs }
+                }
+                await sleep(150)
+              }
+              throw new Error(`Timed out waiting for ${desc} (events=${this.readAgyEvents().length})`)
+            }
+
+            async waitEventFrom(logPath, pred, timeoutMs = 35_000, fromIdx = 0, desc = 'event') {
+              const dead = Date.now() + timeoutMs
+              while (Date.now() < dead) {
+                const evs = readJsonl(logPath)
+                for (let i = fromIdx; i < evs.length; i++) {
+                  if (pred(evs[i])) return { hit: evs[i], index: i, events: evs }
+                }
+                await sleep(150)
+              }
+              throw new Error(`Timed out waiting for ${desc} (events=${readJsonl(logPath).length})`)
+            }
+
+            async switchProviderUI(provider, targetLabel) {
+              log(`[${this.name}] UI switch ${provider} -> ${targetLabel}`)
+              const direct = this.page.locator(`button[aria-label*="Open ${provider} details and account switcher" i]`).first()
+              const hasDirect = await direct.waitFor({ state: 'visible', timeout: 1500 }).then(() => true, () => false)
+              if (hasDirect) {
+                await direct.click({ force: true })
+              } else {
+                const usageBtn = this.page.locator('button[data-usage-trigger]:visible, button[aria-label="Usage"]:visible').first()
+                await usageBtn.waitFor({ state: 'visible', timeout: 8000 })
+                await usageBtn.click({ force: true })
+                await sleep(300)
+                const sub = this.page.locator(`[role="menu"] :text-is("${provider}")`).first()
+                await sub.waitFor({ state: 'visible', timeout: 6000 })
+                await sub.hover({ force: true })
+                await sleep(350)
+              }
+              await sleep(450)
+              const item = this.page
+                .locator(
+                  `[role="menu"] [role="menuitem"]:has-text("${targetLabel}"), [role="menu"] [role="menuitemradio"]:has-text("${targetLabel}"), [role="menu"] button:has-text("${targetLabel}")`
+                )
+                .first()
+              await item.waitFor({ state: 'visible', timeout: 8000 })
+              await item.click({ force: true })
+              await sleep(500)
+              if (await this.page.locator('[role="menu"]').first().isVisible().catch(() => false)) {
+                await this.page.keyboard.press('Escape').catch(() => {})
+                await sleep(250)
+              }
+            }
+
+            async launchTerminalAgent(agent, promptText = null) {
+              const launch = await this.rpc('agent.launch', {
+                agent,
+                surface: 'terminal',
+                target: { kind: 'existing', worktree: `path:${this.repoDir}` },
+                ...(promptText ? { prompt: { text: promptText, delivery: 'submit' } } : {}),
+                presentation: 'focused'
+              })
+              const paneKey = launch?.outcome?.paneKey ?? launch?.paneKey
+              let pty = null
+              const dead = Date.now() + 25_000
+              while (Date.now() < dead) {
+                pty = (await this.ptys()).find((p) => p.paneKey === paneKey)
+                if (pty) break
+                await sleep(200)
+              }
+              if (!pty) throw new Error(`PTY not found for ${agent} paneKey=${paneKey}`)
+              return { ptyId: pty.id, paneKey }
+            }
+
+            async refreshAgyUsage(ids, tags = ['a', 'b', 'c']) {
+              await this.page.evaluate(async () => {
+                await window.api.rateLimits?.refreshAntigravity?.().catch(() => {})
+                await window.api.rateLimits?.fetchInactiveAntigravityAccounts?.(true).catch(() => {})
+              })
+              const dead = Date.now() + 25_000
+              while (Date.now() < dead) {
+                const state = await this.page.evaluate(() => window.api.rateLimits.get())
+                const list = state?.antigravityAccounts || []
+                const ok = tags.every((t) => {
+                  const entry = list.find((a) => a.accountId === ids[t])
+                  return entry && entry.rateLimits?.status === 'ok'
+                })
+                if (ok) return list
+                await sleep(400)
+              }
+              return null
+            }
+
+            async snap(fileName) {
+              const outPath = path.join(OUT_DIR, fileName)
+              await sleep(300)
+              const { data } = await this.cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true })
+              fs.writeFileSync(outPath, Buffer.from(data, 'base64'))
+              log(`[${this.name}] screenshot -> ${fileName}`)
+              return outPath
+            }
+
+            inspectTerminalHostProof() {
+              const hosts = this.inspectHosts()
+              return {
+                hosts,
+                allMatchPackaged: hosts.length > 0 && hosts.every((h) => h.matchesExpected)
+              }
+            }
+          }
+
+          function writeCaseResult(name, obj) {
+            const out = path.join(OUT_DIR, `results-${name}.json`)
+            fs.writeFileSync(out, JSON.stringify(obj, null, 2))
+            log(`[result] ${name} passed=${obj.passed}`)
+          }
+
+          // ============================================================
+          // K1: agy quit & suspended (shell, then editor with unsaved text)
+          //     manual switch + automatic switch after a limit elsewhere
+          // ============================================================
+          async function runK1() {
+            log('=== K1: Manual switch & Automatic limit switch with quit/suspended shells and unsaved editors ===')
+            const manualResult = await (async () => {
+              const env = new CaseEnv('k1-manual', { surface: 'terminal', nativeChat: false, automaticAccountSwitching: false })
+              try {
+                env.prepareFiles({ antigravityAccountSwitchRunningSessions: 'ask' })
+                env.writeScenario({
+                  accounts: {
+                    A: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId, limitOnToken: 'FORCE_HOLD' },
+                    B: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId },
+                    C: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId }
+                  }
+                })
+                await env.launch('boot1')
+                await env.addRepo()
+                const ids = await env.seedAntigravityAccounts('a')
+
+                const names = ['live', 'quit-shell', 'quit-editor', 'susp-shell', 'susp-editor']
+                const panes = {}
+                for (const n of names) {
+                  const fromIdx = env.readAgyEvents().length
+                  const p = await env.launchTerminalAgent('antigravity', `SEED_${n}`)
+                  const { hit: startEv } = await env.waitAgyEvent((e) => e.event === 'terminal/start' && e.paneKey === p.paneKey, 20_000, fromIdx, `start ${n}`)
+                  await env.waitAgyEvent((e) => e.event === 'terminal/hook' && e.eventName === 'Stop' && e.conversationId === startEv.conversationId, 20_000, fromIdx, `stop ${n}`)
+                  // Trigger a quota error (with auto-switch off) so Orca classifies all 5 as held in the Restart now toast.
+                  const errIdx = env.readAgyEvents().length
+                  await env.ptyWrite(p.ptyId, `FORCE_HOLD_${n}\r`)
+                  await env.waitAgyEvent((e) => e.event === 'terminal/hook' && e.eventName === 'Stop' && e.terminationReason === 'ERROR' && e.conversationId === startEv.conversationId, 20_000, errIdx, `error hold ${n}`)
+                  panes[n] = { ...p, convId: startEv.conversationId, agyPid: startEv.pid }
+                }
+                await sleep(800)
+
+                // Switch by hand A -> B via Usage menu UI
+                await env.switchProviderUI('Antigravity', 'Account B')
+                const restartNowBtn = env.page.locator('[data-sonner-toast] button:visible, [role="dialog"] button:visible').filter({ hasText: /Restart now|Restart \d+ session|Restart session/i }).first()
+                await restartNowBtn.waitFor({ state: 'visible', timeout: 15_000 })
+                const toastBefore = await env.readToasts()
+
+                // Before clicking Restart now, quit or suspend 4 of the 5 panes into shell and unsaved vim!
+                // 1) quit-shell: exit agy -> bash with partial command
+                await env.ptyWrite(panes['quit-shell'].ptyId, '/exit\r')
+                await env.waitScreen(panes['quit-shell'].ptyId, /\$\s*$/, 10_000)
+                await env.ptyWrite(panes['quit-shell'].ptyId, 'echo HALF_MANUAL_QUIT')
+
+                // 2) quit-editor: exit agy -> vim with unsaved text
+                await env.ptyWrite(panes['quit-editor'].ptyId, '/exit\r')
+                await env.waitScreen(panes['quit-editor'].ptyId, /\$\s*$/, 10_000)
+                await env.ptyWrite(panes['quit-editor'].ptyId, 'vim -u NONE -n --cmd "set t_ti= t_te=" draft-quit.txt\r')
+                await sleep(700)
+                await env.ptyWrite(panes['quit-editor'].ptyId, 'iUNSAVED_QUIT_MANUAL')
+                await env.waitScreen(panes['quit-editor'].ptyId, /UNSAVED_QUIT_MANUAL/, 10_000)
+
+                // 3) susp-shell: Ctrl+Z -> bash with stopped agy + partial command
+                await env.ptyWrite(panes['susp-shell'].ptyId, '\x1a')
+                await env.waitScreen(panes['susp-shell'].ptyId, /Stopped|\$\s*$/, 10_000)
+                await env.ptyWrite(panes['susp-shell'].ptyId, 'echo HALF_MANUAL_SUSP')
+
+                // 4) susp-editor: Ctrl+Z -> vim with unsaved text + stopped agy
+                await env.ptyWrite(panes['susp-editor'].ptyId, '\x1a')
+                await env.waitScreen(panes['susp-editor'].ptyId, /Stopped|\$\s*$/, 10_000)
+                await env.ptyWrite(panes['susp-editor'].ptyId, 'vim -u NONE -n --cmd "set t_ti= t_te=" draft-susp.txt\r')
+                await sleep(700)
+                await env.ptyWrite(panes['susp-editor'].ptyId, 'iUNSAVED_SUSP_MANUAL')
+                await env.waitScreen(panes['susp-editor'].ptyId, /UNSAVED_SUSP_MANUAL/, 10_000)
+
+                const procsBefore = env.listMyProcs()
+                const vimPidsBefore = procsBefore.filter((p) => p.comm === 'vim').map((p) => p.pid).sort()
+                const stoppedAgyBefore = procsBefore.filter((p) => p.comm === 'agy' && p.stat.startsWith('T')).map((p) => p.pid).sort()
+                const afterIdx = env.readAgyEvents().length
+
+                // Click Restart now!
+                await restartNowBtn.click({ force: true })
+                await env.waitAgyEvent(
+                  (e) => e.event === 'terminal/start' && e.account === 'B' && e.conversationId === panes.live.convId,
+                  25_000,
+                  afterIdx,
+                  'live pane restarted on B'
+                )
+                await sleep(3000)
+
+                const procsAfter = env.listMyProcs()
+                const vimPidsAfter = procsAfter.filter((p) => p.comm === 'vim').map((p) => p.pid).sort()
+                const stoppedAgyAfter = procsAfter.filter((p) => p.comm === 'agy' && p.stat.startsWith('T')).map((p) => p.pid).sort()
+                const ptysAfter = await env.ptys()
+                const ptyIdSet = new Set(ptysAfter.map((p) => p.id))
+                const screens = {}
+                for (const n of ['quit-shell', 'quit-editor', 'susp-shell', 'susp-editor']) {
+                  screens[n] = await env.getScreenText(panes[n].ptyId)
+                }
+                const toastsAfter = await env.readToasts()
+                const warningToasts = toastsAfter.recorded.filter((t) => /Couldn't check for running Antigravity sessions/i.test(t))
+                const liveBStarts = env.readAgyEvents().slice(afterIdx).filter((e) => e.event === 'terminal/start' && e.account === 'B')
+
+                // Focus quit-editor tab/pane if visible and take screenshot
+                await env.snap('k1-manual-kept-editor.png')
+
+                const keptAll4Ptys = ['quit-shell', 'quit-editor', 'susp-shell', 'susp-editor'].every((n) => ptyIdSet.has(panes[n].ptyId))
+                const keptVims = vimPidsBefore.length === 2 && JSON.stringify(vimPidsBefore) === JSON.stringify(vimPidsAfter)
+                const keptStoppedAgy = stoppedAgyBefore.length === 2 && JSON.stringify(stoppedAgyBefore) === JSON.stringify(stoppedAgyAfter)
+                const keptTexts =
+                  screens['quit-shell'].includes('HALF_MANUAL_QUIT') &&
+                  screens['quit-editor'].includes('UNSAVED_QUIT_MANUAL') &&
+                  screens['susp-shell'].includes('HALF_MANUAL_SUSP') &&
+                  screens['susp-editor'].includes('UNSAVED_SUSP_MANUAL')
+                const liveMovedOnce = liveBStarts.length === 1 && liveBStarts[0].conversationId === panes.live.convId
+                const warningShown = warningToasts.length >= 1
+
+                const hostProof = env.inspectTerminalHostProof()
+                const stop = await env.stopGraceful()
+                return {
+                  passed: keptAll4Ptys && keptVims && keptStoppedAgy && keptTexts && liveMovedOnce && warningShown && hostProof.allMatchPackaged && stop.graceful,
+                  keptAll4Ptys,
+                  keptVims,
+                  vimPidsBefore,
+                  vimPidsAfter,
+                  keptStoppedAgy,
+                  stoppedAgyBefore,
+                  stoppedAgyAfter,
+                  keptTexts,
+                  liveMovedOnce,
+                  liveBStarts: liveBStarts.map((e) => ({ account: e.account, convId: e.conversationId, resumed: e.resumed })),
+                  warningShown,
+                  warningToasts,
+                  toastBefore,
+                  toastsAfter,
+                  hostProof,
+                  busProof: env.busProof,
+                  standinProof: env.standinProof,
+                  versions: env.appVersions,
+                  sink: env.checkSinkClean(),
+                  stop
+                }
+              } finally {
+                await env.cleanup()
+              }
+            })()
+
+            const autoResult = await (async () => {
+              const env = new CaseEnv('k1-auto', { surface: 'terminal', nativeChat: false, automaticAccountSwitching: true })
+              try {
+                env.prepareFiles({ antigravityAccountSwitchRunningSessions: 'restart' })
+                env.writeScenario({
+                  accounts: {
+                    A: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId, limitOnToken: 'TRIGGER_LIMIT', gemini5hRemaining: 0.85, geminiWeeklyRemaining: 0.8 },
+                    B: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId, gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9 },
+                    C: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId, gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9 }
+                  }
+                })
+                await env.launch('boot1')
+                await env.addRepo()
+                const ids = await env.seedAntigravityAccounts('a')
+                await env.refreshAgyUsage(ids, ['a', 'b', 'c'])
+
+                const names = ['quit-shell', 'quit-editor', 'susp-shell', 'susp-editor', 'limiter']
+                const panes = {}
+                for (const n of names) {
+                  const fromIdx = env.readAgyEvents().length
+                  const p = await env.launchTerminalAgent('antigravity', `SEED_${n}`)
+                  const { hit: startEv } = await env.waitAgyEvent((e) => e.event === 'terminal/start' && e.paneKey === p.paneKey, 20_000, fromIdx, `start ${n}`)
+                  await env.waitAgyEvent((e) => e.event === 'terminal/hook' && e.eventName === 'Stop' && e.conversationId === startEv.conversationId, 20_000, fromIdx, `stop ${n}`)
+                  panes[n] = { ...p, convId: startEv.conversationId, agyPid: startEv.pid }
+                }
+
+                // Transform first 4 into quit/suspended shells & unsaved vim editors
+                await env.ptyWrite(panes['quit-shell'].ptyId, '/exit\r')
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END'
+                await env.waitScreen(panes['quit-shell'].ptyId, /\$\s*$/, 10_000)
+                await env.ptyWrite(panes['quit-shell'].ptyId, 'echo HALF_AUTO_QUIT')
+
+                await env.ptyWrite(panes['quit-editor'].ptyId, '/exit\r')
+                await env.waitScreen(panes['quit-editor'].ptyId, /\$\s*$/, 10_000)
+                await env.ptyWrite(panes['quit-editor'].ptyId, 'vim -u NONE -n --cmd "set t_ti= t_te=" auto-quit.txt\r')
+                await sleep(700)
+                await env.ptyWrite(panes['quit-editor'].ptyId, 'iUNSAVED_QUIT_AUTO')
+                await env.waitScreen(panes['quit-editor'].ptyId, /UNSAVED_QUIT_AUTO/, 10_000)
+
+                await env.ptyWrite(panes['susp-shell'].ptyId, '\x1a')
+                await env.waitScreen(panes['susp-shell'].ptyId, /Stopped|\$\s*$/, 10_000)
+                await env.ptyWrite(panes['susp-shell'].ptyId, 'echo HALF_AUTO_SUSP')
+
+                await env.ptyWrite(panes['susp-editor'].ptyId, '\x1a')
+                await env.waitScreen(panes['susp-editor'].ptyId, /Stopped|\$\s*$/, 10_000)
+                await env.ptyWrite(panes['susp-editor'].ptyId, 'vim -u NONE -n --cmd "set t_ti= t_te=" auto-susp.txt\r')
+                await sleep(700)
+                await env.ptyWrite(panes['susp-editor'].ptyId, 'iUNSAVED_SUSP_AUTO')
+                await env.waitScreen(panes['susp-editor'].ptyId, /UNSAVED_SUSP_AUTO/, 10_000)
+
+                const procsBefore = env.listMyProcs()
+                const vimPidsBefore = procsBefore.filter((p) => p.comm === 'vim').map((p) => p.pid).sort()
+                const stoppedAgyBefore = procsBefore.filter((p) => p.comm === 'agy' && p.stat.startsWith('T')).map((p) => p.pid).sort()
+                const trigIdx = env.readAgyEvents().length
+
+                // Trigger limit on limiter -> automatic switch A -> B!
+                await env.ptyWrite(panes.limiter.ptyId, 'TRIGGER_LIMIT please continue\r')
+                await env.waitAgyEvent(
+                  (e) => e.event === 'terminal/prompt' && e.account === 'B' && e.action === 'reply' && e.conversationId === panes.limiter.convId,
+                  45_000,
+                  trigIdx,
+                  'limiter continued on B'
+                )
+                await sleep(3000)
+
+                const procsAfter = env.listMyProcs()
+                const vimPidsAfter = procsAfter.filter((p) => p.comm === 'vim').map((p) => p.pid).sort()
+                const stoppedAgyAfter = procsAfter.filter((p) => p.comm === 'agy' && p.stat.startsWith('T')).map((p) => p.pid).sort()
+                const ptysAfter = await env.ptys()
+                const ptyIdSet = new Set(ptysAfter.map((p) => p.id))
+                const screens = {}
+                for (const n of ['quit-shell', 'quit-editor', 'susp-shell', 'susp-editor']) {
+                  screens[n] = await env.getScreenText(panes[n].ptyId)
+                }
+                const toastsAfter = await env.readToasts()
+                const bStarts = env.readAgyEvents().slice(trigIdx).filter((e) => e.event === 'terminal/start' && e.account === 'B')
+
+                const keptAll4Ptys = ['quit-shell', 'quit-editor', 'susp-shell', 'susp-editor'].every((n) => ptyIdSet.has(panes[n].ptyId))
+                const keptVims = vimPidsBefore.length === 2 && JSON.stringify(vimPidsBefore) === JSON.stringify(vimPidsAfter)
+                const keptStoppedAgy = stoppedAgyBefore.length === 2 && JSON.stringify(stoppedAgyBefore) === JSON.stringify(stoppedAgyAfter)
+                const keptTexts =
+                  screens['quit-shell'].includes('HALF_AUTO_QUIT') &&
+                  screens['quit-editor'].includes('UNSAVED_QUIT_AUTO') &&
+                  screens['susp-shell'].includes('HALF_AUTO_SUSP') &&
+                  screens['susp-editor'].includes('UNSAVED_SUSP_AUTO')
+                const onlyLimiterMoved = bStarts.length === 1 && bStarts[0].conversationId === panes.limiter.convId
+
+                const hostProof = env.inspectTerminalHostProof()
+                const stop = await env.stopGraceful()
+                return {
+                  passed: keptAll4Ptys && keptVims && keptStoppedAgy && keptTexts && onlyLimiterMoved && hostProof.allMatchPackaged && stop.graceful,
+                  keptAll4Ptys,
+                  keptVims,
+                  vimPidsBefore,
+                  vimPidsAfter,
+                  keptStoppedAgy,
+                  stoppedAgyBefore,
+                  stoppedAgyAfter,
+                  keptTexts,
+                  onlyLimiterMoved,
+                  bStarts: bStarts.map((e) => ({ account: e.account, convId: e.conversationId, resumed: e.resumed })),
+                  toastsAfter,
+                  hostProof,
+                  busProof: env.busProof,
+                  versions: env.appVersions,
+                  sink: env.checkSinkClean(),
+                  stop
+                }
+              } finally {
+                await env.cleanup()
+              }
+            })()
+
+            writeCaseResult('k1', {
+              case: 'K1',
+              passed: manualResult.passed && autoResult.passed,
+              manual: manualResult,
+              auto: autoResult
+            })
+          }
+
+          // ============================================================
+          // K2: agy at a limit goes on once on B in the same conversation:
+          //     terminal 5 times, orchestration worker 5 times
+          // ============================================================
+          async function runK2() {
+            log('=== K2: agy limit -> B once in same conversation (5x terminal, 5x orchestration worker) ===')
+            const terminalRuns = []
+            for (let i = 1; i <= 5; i++) {
+              const env = new CaseEnv(`k2-term-${i}`, { surface: 'terminal', nativeChat: false, automaticAccountSwitching: true })
+              try {
+                env.prepareFiles()
+                env.writeScenario({
+                  accounts: {
+                    A: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId, limitOnToken: 'TRIGGER_A', gemini5hRemaining: 0.85, geminiWeeklyRemaining: 0.8 },
+                    B: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId, gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9 },
+                    C: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId, gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9 }
+                  }
+                })
+                await env.launch('boot1')
+                await env.addRepo()
+                const ids = await env.seedAntigravityAccounts('a')
+                await env.refreshAgyUsage(ids, ['a', 'b', 'c'])
+
+                const fromIdx = env.readAgyEvents().length
+                const p = await env.launchTerminalAgent('antigravity', `SEED_TERM_${i}`)
+                const { hit: startA } = await env.waitAgyEvent((e) => e.event === 'terminal/start' && e.account === 'A' && e.paneKey === p.paneKey, 25_000, fromIdx, 'start A')
+                await env.waitAgyEvent((e) => e.event === 'terminal/hook' && e.eventName === 'Stop' && e.conversationId === startA.conversationId, 25_000, fromIdx, 'seed stop A')
+
+                const trigIdx = env.readAgyEvents().length
+                await env.ptyWrite(p.ptyId, `TRIGGER_A_TURN_${i}\r`)
+                await env.waitAgyEvent((e) => e.event === 'terminal/prompt' && e.account === 'A' && e.action === 'quota_limit', 25_000, trigIdx, 'quota limit A')
+                const { hit: promptB } = await env.waitAgyEvent((e) => e.event === 'terminal/prompt' && e.account === 'B' && e.action === 'reply', 45_000, trigIdx, 'continue B')
+                await sleep(4000)
+
+                const evs = env.readAgyEvents().slice(trigIdx)
+                const bStarts = evs.filter((e) => e.event === 'terminal/start' && e.account === 'B')
+                const bPrompts = evs.filter((e) => e.event === 'terminal/prompt' && e.account === 'B')
+                const list = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+                const hostProof = env.inspectTerminalHostProof()
+                const sameConv = promptB.conversationId === startA.conversationId && bStarts.every((e) => e.conversationId === startA.conversationId && e.resumed === true)
+                if (i === 1) await env.snap('k2-terminal-continued.png')
+                const stop = await env.stopGraceful()
+                terminalRuns.push({
+                  round: i,
+                  passed: sameConv && bStarts.length === 1 && bPrompts.length === 1 && list.selectedAccountId === ids.b && list.activeAccountId === ids.b && hostProof.allMatchPackaged && stop.graceful,
+                  convId: startA.conversationId,
+                  bConvId: promptB.conversationId,
+                  sameConv,
+                  bStarts: bStarts.length,
+                  bPrompts: bPrompts.length,
+                  selectedIsB: list.selectedAccountId === ids.b,
+                  activeIsB: list.activeAccountId === ids.b,
+                  hostProof,
+                  sink: env.checkSinkClean(),
+                  stop
+                })
+              } finally {
+                await env.cleanup()
+              }
+            }
+
+            const workerRuns = []
+            for (let i = 1; i <= 5; i++) {
+              const env = new CaseEnv(`k2-worker-${i}`, { surface: 'terminal', nativeChat: false, automaticAccountSwitching: true })
+              try {
+                env.prepareFiles()
+                env.writeScenario({
+                  accounts: {
+                    A: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId, limitOnToken: 'TRIGGER_WORKER', gemini5hRemaining: 0.85, geminiWeeklyRemaining: 0.8 },
+                    B: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId, gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9 },
+                    C: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId, gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9 }
+                  }
+                })
+                await env.launch('boot1')
+                await env.addRepo()
+                const ids = await env.seedAntigravityAccounts('a')
+                await env.refreshAgyUsage(ids, ['a', 'b', 'c'])
+
+                // Create a coordinator terminal so orchestration.runCreate + workerStart have a real caller pane.
+                const coord = await env.rpc('terminal.create', { worktree: `path:${env.repoDir}` })
+                const coordHandle = coord?.handle || coord?.terminal?.handle
+                if (!coordHandle) throw new Error(`No coordHandle: ${JSON.stringify(coord)}`)
+                const created = await env.rpc('orchestration.runCreate', { from: coordHandle, objective: `Worker limit check ${i}` }, true)
+                const runId = created?.run?.id
+                if (!runId) throw new Error(`No runId: ${JSON.stringify(created)}`)
+
+                const fromIdx = env.readAgyEvents().length
+                const started = await env.rpc(
+                  'orchestration.workerStart',
+                  {
+                    from: coordHandle,
+                    run: runId,
+                    worktree: `path:${env.repoDir}`,
+                    agent: 'antigravity',
+                    spec: `SEED_WORKER_${i} please reply once`,
+                    timeoutMs: 45_000
+                  },
+                  true
+                )
+                const { hit: startA } = await env.waitAgyEvent((e) => e.event === 'terminal/start' && e.account === 'A', 25_000, fromIdx, 'worker start A')
+                await env.waitAgyEvent((e) => e.event === 'terminal/hook' && e.eventName === 'Stop' && e.conversationId === startA.conversationId, 25_000, fromIdx, 'worker seed stop A')
+
+                const workerPty = (await env.ptys()).find((p) => p.paneKey === startA.paneKey)
+                if (!workerPty) throw new Error(`Worker PTY not found for paneKey=${startA.paneKey}`)
+
+                const trigIdx = env.readAgyEvents().length
+                await env.ptyWrite(workerPty.id, `TRIGGER_WORKER_${i}\r`)
+                await env.waitAgyEvent((e) => e.event === 'terminal/prompt' && e.account === 'A' && e.action === 'quota_limit', 25_000, trigIdx, 'worker quota limit A')
+                const { hit: promptB } = await env.waitAgyEvent((e) => e.event === 'terminal/prompt' && e.account === 'B' && e.action === 'reply', 45_000, trigIdx, 'worker continue B')
+                await sleep(4000)
+
+                const evs = env.readAgyEvents().slice(trigIdx)
+                const bStarts = evs.filter((e) => e.event === 'terminal/start' && e.account === 'B')
+                const bPrompts = evs.filter((e) => e.event === 'terminal/prompt' && e.account === 'B')
+                const list = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+                const hostProof = env.inspectTerminalHostProof()
+                const sameConv = promptB.conversationId === startA.conversationId && bStarts.every((e) => e.conversationId === startA.conversationId && e.resumed === true)
+                if (i === 1) await env.snap('k2-worker-continued.png')
+                const stop = await env.stopGraceful()
+                workerRuns.push({
+                  round: i,
+                  passed: sameConv && bStarts.length === 1 && bPrompts.length === 1 && list.selectedAccountId === ids.b && list.activeAccountId === ids.b && hostProof.allMatchPackaged && stop.graceful,
+                  workerMode: started?.mode?.mode || null,
+                  convId: startA.conversationId,
+                  bConvId: promptB.conversationId,
+                  sameConv,
+                  bStarts: bStarts.length,
+                  bPrompts: bPrompts.length,
+                  selectedIsB: list.selectedAccountId === ids.b,
+                  activeIsB: list.activeAccountId === ids.b,
+                  hostProof,
+                  sink: env.checkSinkClean(),
+                  stop
+                })
+              } finally {
+                await env.cleanup()
+              }
+            }
+
+            writeCaseResult('k2', {
+              case: 'K2',
+              passed: terminalRuns.every((r) => r.passed) && workerRuns.every((r) => r.passed),
+              terminalPassed: `${terminalRuns.filter((r) => r.passed).length}/5`,
+              workerPassed: `${workerRuns.filter((r) => r.passed).length}/5`,
+              terminalRuns,
+              workerRuns
+            })
+          }
+
+          // ============================================================
+          // K3: Codex and Claude: Restart after switch by hand brings same
+          //     conversation back on new account; with a shell in front nothing is ended.
+          // ============================================================
+          async function runK3() {
+            log('=== K3: Stand-in Codex & Claude manual switch Restart + shell-in-front protection ===')
+            const codexResult = await (async () => {
+              const env = new CaseEnv('k3-codex', { surface: 'terminal', nativeChat: false, automaticAccountSwitching: false, seedCodex: true })
+              try {
+                env.prepareFiles()
+                await env.launch('boot1')
+                await env.addRepo()
+                await env.page.evaluate(() => window.api.codexAccounts.select({ accountId: 'codex-acct-a', runtime: 'host' }))
+                await sleep(500)
+
+                // Launch 2 stand-in Codex terminals on Account A: live + child-shell
+                const idx1 = env.readCodexEvents().length
+                const live = await env.launchTerminalAgent('codex', 'SEED_CODEX_LIVE')
+                const { hit: startLive } = await env.waitEventFrom(env.codexLogPath, (e) => e.event === 'start' && e.paneKey === live.paneKey, 20_000, idx1, 'codex live start')
+                await env.waitEventFrom(env.codexLogPath, (e) => e.event === 'hook' && e.eventName === 'Stop' && e.conversationId === startLive.conversationId, 20_000, idx1, 'codex live stop')
+
+                const idx2 = env.readCodexEvents().length
+                const held = await env.launchTerminalAgent('codex', 'SEED_CODEX_SHELL')
+                const { hit: startHeld } = await env.waitEventFrom(env.codexLogPath, (e) => e.event === 'start' && e.paneKey === held.paneKey, 20_000, idx2, 'codex held start')
+                await env.waitEventFrom(env.codexLogPath, (e) => e.event === 'hook' && e.eventName === 'Stop' && e.conversationId === startHeld.conversationId, 20_000, idx2, 'codex held stop')
+
+                // Exit stand-in Codex in held pane and launch a foreground shell (subshell) so a shell is in front.
+                await env.ptyWrite(held.ptyId, '/exit\r')
+                await env.waitScreen(held.ptyId, /\$\s*$/, 10_000)
+                await env.ptyWrite(held.ptyId, 'bash --norc --noprofile\r')
+                await sleep(600)
+                await env.ptyWrite(held.ptyId, 'echo CODEX_SHELL_FRONT\r')
+                await env.waitScreen(held.ptyId, /CODEX_SHELL_FRONT/, 10_000)
+
+                const subshellPidsBefore = env.listMyProcs().filter((p) => p.args.includes('bash --norc --noprofile')).map((p) => p.pid)
+                const switchIdx = env.readCodexEvents().length
+
+                // Switch Codex account by hand A -> B via UI
+                await env.switchProviderUI('Codex', 'codex-b@example.invalid')
+                const dlg = env.page.locator('[role="dialog"]:visible').filter({ hasText: /Codex account switched/i }).first()
+                await dlg.waitFor({ state: 'visible', timeout: 15_000 })
+                const restartAllBtn = dlg.locator('button:visible').filter({ hasText: /Restart all|^Restart$/i }).first()
+                await restartAllBtn.click({ force: true })
+                await sleep(600)
+                const confirmDlg = env.page.locator('[role="dialog"]:visible').filter({ hasText: /Restart \d+ Codex session/i }).first()
+                if (await confirmDlg.isVisible().catch(() => false)) {
+                  await confirmDlg.getByRole('button', { name: /Restart all/i }).first().click({ force: true })
+                }
+
+                // Wait for live Codex to restart on B with the SAME conversation ID
+                const { hit: resumedB } = await env.waitEventFrom(
+                  env.codexLogPath,
+                  (e) => e.event === 'start' && e.account === 'B' && e.conversationId === startLive.conversationId,
+                  25_000,
+                  switchIdx,
+                  'codex live resumed on B'
+                )
+                await sleep(2500)
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END'
+                const ptysAfter = await env.ptys()
+                const newLivePty = ptysAfter.find((p) => p.paneKey === live.paneKey)
+                let promptB = null
+                if (newLivePty) {
+                  const pIdx = env.readCodexEvents().length
+                  await env.ptyWrite(newLivePty.id, 'VERIFY_CODEX_B\r')
+                  promptB = (await env.waitEventFrom(env.codexLogPath, (e) => e.event === 'prompt' && e.account === 'B' && e.conversationId === startLive.conversationId, 15_000, pIdx, 'codex prompt B')).hit
+                }
+
+                const subshellPidsAfter = env.listMyProcs().filter((p) => p.args.includes('bash --norc --noprofile')).map((p) => p.pid)
+                const heldPtyStillThere = ptysAfter.some((p) => p.id === held.ptyId)
+                const heldNeverRestarted = !env.readCodexEvents().slice(switchIdx).some((e) => e.conversationId === startHeld.conversationId)
+                const toasts = await env.readToasts()
+                const hostProof = env.inspectTerminalHostProof()
+                const stop = await env.stopGraceful()
+
+                return {
+                  passed:
+                    resumedB.resumed === true &&
+                    resumedB.conversationId === startLive.conversationId &&
+                    Boolean(promptB) &&
+                    heldPtyStillThere &&
+                    heldNeverRestarted &&
+                    subshellPidsBefore.length === 1 &&
+                    JSON.stringify(subshellPidsBefore) === JSON.stringify(subshellPidsAfter) &&
+                    hostProof.allMatchPackaged &&
+                    stop.graceful,
+                  liveConvId: startLive.conversationId,
+                  resumedOnB: { account: resumedB.account, convId: resumedB.conversationId, resumed: resumedB.resumed, codexHome: resumedB.codexHome },
+                  promptB: promptB ? { account: promptB.account, convId: promptB.conversationId } : null,
+                  heldPtyStillThere,
+                  heldNeverRestarted,
+                  subshellPidsBefore,
+                  subshellPidsAfter,
+                  toasts,
+                  hostProof,
+                  sink: env.checkSinkClean(),
+                  stop
+                }
+              } finally {
+                await env.cleanup()
+              }
+            })()
+
+            const claudeResult = await (async () => {
+              const env = new CaseEnv('k3-claude', { surface: 'terminal', nativeChat: false, automaticAccountSwitching: false, seedClaude: true })
+              try {
+                env.prepareFiles({ claudeAccountSwitchRunningSessions: 'ask' })
+                await env.launch('boot1')
+                await env.addRepo()
+                await env.page.evaluate(() => window.api.claudeAccounts.select({ accountId: 'claude-acct-a', runtime: 'host' }))
+                await sleep(500)
+
+                // Launch 2 stand-in Claude terminals on Account A: live + shell-in-front
+                const idx1 = env.readClaudeEvents().length
+                const live = await env.launchTerminalAgent('claude', 'SEED_CLAUDE_LIVE')
+                const { hit: startLive } = await env.waitEventFrom(env.claudeLogPath, (e) => e.event === 'start' && e.paneKey === live.paneKey, 20_000, idx1, 'claude live start')
+                await env.waitEventFrom(env.claudeLogPath, (e) => e.event === 'hook' && e.eventName === 'Stop' && e.conversationId === startLive.conversationId, 20_000, idx1, 'claude live stop')
+
+                const idx2 = env.readClaudeEvents().length
+                const held = await env.launchTerminalAgent('claude', 'SEED_CLAUDE_SHELL')
+                const { hit: startHeld } = await env.waitEventFrom(env.claudeLogPath, (e) => e.event === 'start' && e.paneKey === held.paneKey, 20_000, idx2, 'claude held start')
+                await env.waitEventFrom(env.claudeLogPath, (e) => e.event === 'hook' && e.eventName === 'Stop' && e.conversationId === startHeld.conversationId, 20_000, idx2, 'claude held stop')
+
+                // Type a draft char (no Enter) in both so smart-switch holds them for the Restart now button!
+                await env.ptyWrite(live.ptyId, 'DRAFT')
+                await env.ptyWrite(held.ptyId, 'DRAFT')
+                await sleep(400)
+
+                // Switch Claude account by hand A -> B via UI
+                await env.switchProviderUI('Claude', 'claude-b@example.invalid')
+                const restartNowBtn = env.page.locator('[data-sonner-toast] button:visible, [role="dialog"] button:visible').filter({ hasText: /Restart now|Restart \d+ session|Restart session/i }).first()
+                await restartNowBtn.waitFor({ state: 'visible', timeout: 15_000 })
+
+                // Before clicking Restart now, exit stand-in Claude in held pane to bare bash shell!
+                await env.ptyWrite(held.ptyId, '\x03')
+                await env.waitScreen(held.ptyId, /\$\s*$/, 10_000)
+                await env.ptyWrite(held.ptyId, 'echo CLAUDE_SHELL_FRONT')
+                await sleep(400)
+
+                const switchIdx = env.readClaudeEvents().length
+                await restartNowBtn.click({ force: true })
+
+                const { hit: resumedB } = await env.waitEventFrom(
+                  env.claudeLogPath,
+                  (e) => e.event === 'start' && e.account === 'B' && e.conversationId === startLive.conversationId,
+                  25_000,
+                  switchIdx,
+                  'claude live resumed on B'
+                )
+                await sleep(2500)
+
+                const ptysAfter = await env.ptys()
+                const newLivePty = ptysAfter.find((p) => p.paneKey === live.paneKey)
+                let promptB = null
+                if (newLivePty) {
+                  const pIdx = env.readClaudeEvents().length
+                  await env.ptyWrite(newLivePty.id, 'VERIFY_CLAUDE_B\r')
+                  promptB = (await env.waitEventFrom(env.claudeLogPath, (e) => e.event === 'prompt' && e.account === 'B' && e.conversationId === startLive.conversationId, 15_000, pIdx, 'claude prompt B')).hit
+                }
+
+                const heldPtyStillThere = ptysAfter.some((p) => p.id === held.ptyId)
+                const heldScreen = await env.getScreenText(held.ptyId)
+                const heldNeverRestarted = !env.readClaudeEvents().slice(switchIdx).some((e) => e.conversationId === startHeld.conversationId)
+                const toasts = await env.readToasts()
+                const warningShown = toasts.recorded.some((t) => /Couldn't check for running Claude sessions/i.test(t))
+                const hostProof = env.inspectTerminalHostProof()
+                const stop = await env.stopGraceful()
+
+                return {
+                  passed:
+                    resumedB.resumed === true &&
+                    resumedB.conversationId === startLive.conversationId &&
+                    Boolean(promptB) &&
+                    heldPtyStillThere &&
+                    heldScreen.includes('CLAUDE_SHELL_FRONT') &&
+                    heldNeverRestarted &&
+                    warningShown &&
+                    hostProof.allMatchPackaged &&
+                    stop.graceful,
+                  liveConvId: startLive.conversationId,
+                  resumedOnB: { account: resumedB.account, convId: resumedB.conversationId, resumed: resumedB.resumed, configDir: resumedB.configDir },
+                  promptB: promptB ? { account: promptB.account, convId: promptB.conversationId } : null,
+                  heldPtyStillThere,
+                  heldScreenHasText: heldScreen.includes('CLAUDE_SHELL_FRONT'),
+                  heldNeverRestarted,
+                  warningShown,
+                  toasts,
+                  hostProof,
+                  sink: env.checkSinkClean(),
+                  stop
+                }
+              } finally {
+                await env.cleanup()
+              }
+            })()
+
+            writeCaseResult('k3', {
+              case: 'K3',
+              passed: codexResult.passed && claudeResult.passed,
+              codex: codexResult,
+              claude: claudeResult
+            })
+          }
+
+          // ============================================================
+          // K4: Two quick Antigravity switches, A and then B at once,
+          //     with 3 terminals, also while first restart is under way, 5 rounds:
+          //     every terminal ends on B, same conversation.
+          // ============================================================
+          async function runK4() {
+            log('=== K4: Two quick Antigravity switches A -> B with 3 terminals (5 rounds) ===')
+            const delays = [0, 50, 200, 500, 1000]
+            const rounds = []
+
+            for (let r = 0; r < delays.length; r++) {
+              const delayMs = delays[r]
+              const env = new CaseEnv(`k4-r${r + 1}`, { surface: 'terminal', nativeChat: false, automaticAccountSwitching: false })
+              try {
+                env.prepareFiles({ antigravityAccountSwitchRunningSessions: 'restart' })
+                env.writeScenario({
+                  accounts: {
+                    A: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId },
+                    B: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId },
+                    C: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId }
+                  }
+                })
+                await env.launch('boot1')
+                await env.addRepo()
+                const ids = await env.seedAntigravityAccounts('c')
+
+                // Launch 3 live agy terminals on C
+                const panes = []
+                for (let t = 1; t <= 3; t++) {
+                  const fromIdx = env.readAgyEvents().length
+                  const p = await env.launchTerminalAgent('antigravity', `SEED_K4_R${r + 1}_T${t}`)
+                  const { hit: st } = await env.waitAgyEvent((e) => e.event === 'terminal/start' && e.account === 'C' && e.paneKey === p.paneKey, 20_000, fromIdx, `start t${t}`)
+                  await env.waitAgyEvent((e) => e.event === 'terminal/hook' && e.eventName === 'Stop' && e.conversationId === st.conversationId, 20_000, fromIdx, `stop t${t}`)
+                  panes.push({ idx: t, ptyId: p.ptyId, paneKey: p.paneKey, convId: st.conversationId })
+                }
+                await sleep(600)
+
+                const switchIdx = env.readAgyEvents().length
+                // Fire switch to A, then switch to B after delayMs (0ms = at once; 50..1000ms = while first restart is under way)
+                const pA = env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.a })
+                if (delayMs > 0) await sleep(delayMs)
+                const pB = env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b })
+                await Promise.all([pA, pB])
+
+                // Wait for restarts to settle (up to 12s after switches complete)
+                await sleep(8000)
+
+                // Send a verification prompt to each of the 3 panes and see WHICH account & conversation answers!
+                const ptysNow = await env.ptys()
+                const terminalChecks = []
+                for (const pane of panes) {
+                  const curPty = ptysNow.find((p) => p.paneKey === pane.paneKey)
+                  const probeIdx = env.readAgyEvents().length
+                  let answer = null
+                  if (curPty) {
+                    await env.ptyWrite(curPty.id, `PROBE_K4_R${r + 1}_T${pane.idx}\r`)
+                    try {
+                      const { hit } = await env.waitAgyEvent(
+                        (e) => e.event === 'terminal/prompt' && String(e.promptPreview || '').includes(`PROBE_K4_R${r + 1}_T${pane.idx}`),
+                        12_000,
+                        probeIdx,
+                        `probe r${r + 1} t${pane.idx}`
+                      )
+                      answer = { account: hit.account, convId: hit.conversationId, pid: hit.pid, resumed: hit.resumed }
+                    } catch {
+                      answer = { error: 'no_reply' }
+                    }
+                  }
+                  const startsForPane = env
+                    .readAgyEvents()
+                    .slice(switchIdx)
+                    .filter((e) => e.event === 'terminal/start' && e.paneKey === pane.paneKey)
+                    .map((e) => ({ account: e.account, convId: e.conversationId, pid: e.pid, resumed: e.resumed, t: e.t }))
+                  terminalChecks.push({
+                    idx: pane.idx,
+                    origConvId: pane.convId,
+                    ptyChanged: curPty ? curPty.id !== pane.ptyId : false,
+                    answer,
+                    startsForPane,
+                    ok: Boolean(answer && answer.account === 'B' && answer.convId === pane.convId)
+                  })
+                }
+
+                const list = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+                const hostProof = env.inspectTerminalHostProof()
+                const stop = await env.stopGraceful()
+                rounds.push({
+                  round: r + 1,
+                  delayMs,
+                  passed: terminalChecks.every((c) => c.ok) && list.selectedAccountId === ids.b && list.activeAccountId === ids.b && hostProof.allMatchPackaged && stop.graceful,
+                  selectedIsB: list.selectedAccountId === ids.b,
+                  activeIsB: list.activeAccountId === ids.b,
+                  terminalChecks,
+                  hostProof,
+                  sink: env.checkSinkClean(),
+                  stop
+                })
+              } finally {
+                await env.cleanup()
+              }
+            }
+
+            writeCaseResult('k4', {
+              case: 'K4',
+              passed: rounds.every((r) => r.passed),
+              roundsPassed: `${rounds.filter((r) => r.passed).length}/5`,
+              rounds
+            })
+          }
+
+          // ============================================================
+          // K5: Rename C at same moment as choosing B (10 rounds); add D
+          //     and remove D during a switch.
+          // K7: Restart Orca afterwards: selection, names, logins as before,
+          //     every terminal on its account.
+          // ============================================================
+          async function runK5AndK7() {
+            log('=== K5 + K7: Concurrent rename/add/remove during switch, then cold restart ===')
+            const env = new CaseEnv('k5-k7', { surface: 'terminal', nativeChat: false, automaticAccountSwitching: false, seedCodex: true, seedClaude: true })
+            try {
+              env.prepareFiles({ antigravityAccountSwitchRunningSessions: 'keep' })
+              env.writeScenario({
+                accounts: {
+                  A: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId },
+                  B: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId },
+                  C: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId },
+                  D: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId }
+                }
+              })
+              await env.launch('boot1')
+              await env.addRepo()
+              const ids = await env.seedAntigravityAccounts('a')
+
+              // K5 part 1: 10 rounds concurrent rename C + select B
+              const renameRounds = []
+              for (let n = 1; n <= 10; n++) {
+                execFileSync(path.join(env.binDir, 'agy'), ['refresh-token', String(10 + n)], { env: env.envForLaunch, stdio: 'ignore' })
+                const wantedName = `Account C revised ${n}`
+                await Promise.all([
+                  env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b, runningSessions: 'keep' }),
+                  env.rpc('accounts.antigravityRename', { target: { runtime: 'host' }, accountId: ids.c, displayName: wantedName })
+                ])
+                const list = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+                const cEntry = list.accounts.find((a) => a.id === ids.c)
+                renameRounds.push({
+                  round: n,
+                  wantedName,
+                  seenName: cEntry?.displayName ?? null,
+                  selectedIsB: list.selectedAccountId === ids.b,
+                  activeIsB: list.activeAccountId === ids.b,
+                  passed: cEntry?.displayName === wantedName && list.selectedAccountId === ids.b && list.activeAccountId === ids.b
+                })
+                await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.a, runningSessions: 'keep' })
+              }
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END'
+              // Refresh A generation 51, switch to B and back to A -> renewal preserved
+              execFileSync(path.join(env.binDir, 'agy'), ['refresh-token', '51'], { env: env.envForLaunch, stdio: 'ignore' })
+              await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b, runningSessions: 'keep' })
+              await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.a, runningSessions: 'keep' })
+              const aAfterRoundTrip = env.readAgyTokenDisk()?.token?.access_token || null
+
+              // K5 part 2: Add D during switch to B
+              env.writeAgyToken('d', '1004', 4)
+              await Promise.all([
+                env.rpc('accounts.antigravityAddCurrent', { runtime: 'host' }),
+                env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b, runningSessions: 'keep' })
+              ])
+              const afterAddList = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+              ids.d = (afterAddList.accounts || []).find((a) => a.subject === '1004')?.id || null
+              const addOk =
+                Boolean(ids.d) &&
+                afterAddList.accounts.length === 4 &&
+                afterAddList.accounts.find((a) => a.id === ids.c)?.displayName === 'Account C revised 10'
+
+              // Remove D during switch to A (ensure A is active, then remove D while switching to B or A)
+              // Wait: removeAccount refuses if D is active; currently B is active! So select A + remove D concurrently!
+              await Promise.all([
+                env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.a, runningSessions: 'keep' }),
+                env.rpc('accounts.antigravityRemove', { target: { runtime: 'host' }, accountId: ids.d })
+              ])
+              const afterRemoveList = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+              const removeOk =
+                afterRemoveList.accounts.length === 3 &&
+                !afterRemoveList.accounts.some((a) => a.id === ids.d) &&
+                afterRemoveList.accounts.find((a) => a.id === ids.c)?.displayName === 'Account C revised 10'
+
+              // Verify all 3 logins (C, B, A) still work on reselection
+              const loginChecks = {}
+              for (const tag of ['c', 'b', 'a']) {
+                await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids[tag], runningSessions: 'keep' })
+                const l = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+                const tok = env.readAgyTokenDisk()?.token?.access_token || ''
+                loginChecks[tag] = {
+                  selected: l.selectedAccountId === ids[tag],
+                  active: l.activeAccountId === ids[tag],
+                  tokenMatches: tok.includes(`acct-${tag}`),
+                  signedOut: l.accounts.filter((a) => a.signedOut || a.signedOutAt).length
+                }
+              }
+              const allLoginsWork = Object.values(loginChecks).every((c) => c.selected && c.active && c.tokenMatches && c.signedOut === 0)
+
+              const k5Passed =
+                renameRounds.every((r) => r.passed) &&
+                String(aAfterRoundTrip || '').includes('gen-51') &&
+                addOk &&
+                removeOk &&
+                allLoginsWork
+
+              writeCaseResult('k5', {
+                case: 'K5',
+                passed: k5Passed,
+                renamePassed: `${renameRounds.filter((r) => r.passed).length}/10`,
+                renameRounds,
+                aAfterRoundTrip,
+                addOk,
+                removeOk,
+                afterAddCount: afterAddList.accounts.length,
+                afterRemoveCount: afterRemoveList.accounts.length,
+                loginChecks
+              })
+
+              // --------------------------------------------------------
+              // K7: Now set B selected (C still named 'Account C revised 10'),
+              //     open terminals on B (agy + codex + claude), cold-restart Orca,
+              //     verify selection, names, logins, and every terminal on its account!
+              // --------------------------------------------------------
+              await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b, runningSessions: 'keep' })
+              await env.page.evaluate(() => window.api.codexAccounts.select({ accountId: 'codex-acct-b', runtime: 'host' }))
+              await env.page.evaluate(() => window.api.claudeAccounts.select({ accountId: 'claude-acct-b', runtime: 'host' }))
+              await sleep(500)
+
+              const agyIdx = env.readAgyEvents().length
+              const agyPane = await env.launchTerminalAgent('antigravity', 'SEED_K7_AGY')
+              const { hit: agyStart } = await env.waitAgyEvent((e) => e.event === 'terminal/start' && e.account === 'B' && e.paneKey === agyPane.paneKey, 20_000, agyIdx, 'k7 agy start')
+              await env.waitAgyEvent((e) => e.event === 'terminal/hook' && e.eventName === 'Stop' && e.conversationId === agyStart.conversationId, 20_000, agyIdx, 'k7 agy stop')
+
+              const codexIdx = env.readCodexEvents().length
+              const codexPane = await env.launchTerminalAgent('codex', 'SEED_K7_CODEX')
+              const { hit: codexStart } = await env.waitEventFrom(env.codexLogPath, (e) => e.event === 'start' && e.account === 'B' && e.paneKey === codexPane.paneKey, 20_000, codexIdx, 'k7 codex start')
+              await env.waitEventFrom(env.codexLogPath, (e) => e.event === 'hook' && e.eventName === 'Stop' && e.conversationId === codexStart.conversationId, 20_000, codexIdx, 'k7 codex stop')
+
+              const claudeIdx = env.readClaudeEvents().length
+              const claudePane = await env.launchTerminalAgent('claude', 'SEED_K7_CLAUDE')
+              const { hit: claudeStart } = await env.waitEventFrom(env.claudeLogPath, (e) => e.event === 'start' && e.account === 'B' && e.paneKey === claudePane.paneKey, 20_000, claudeIdx, 'k7 claude start')
+              await env.waitEventFrom(env.claudeLogPath, (e) => e.event === 'hook' && e.eventName === 'Stop' && e.conversationId === claudeStart.conversationId, 20_000, claudeIdx, 'k7 claude stop')
+
+              await sleep(1200)
+              const hostBefore = env.inspectTerminalHostProof()
+              const stop1 = await env.stopGraceful()
+              if (!stop1.graceful) throw new Error('K7 boot1 stop was not graceful')
+
+              // Cold restart Orca on the SAME userData, HOME, and private D-Bus + mock.py!
+              const agyBoot2Idx = env.readAgyEvents().length
+              const codexBoot2Idx = env.readCodexEvents().length
+              const claudeBoot2Idx = env.readClaudeEvents().length
+              await env.launch('boot2')
+              await sleep(2500)
+
+              const listAfter = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+              const cAfter = listAfter.accounts.find((a) => a.id === ids.c)
+              const codexListAfter = await env.page.evaluate(() => window.api.codexAccounts.list())
+              const claudeListAfter = await env.page.evaluate(() => window.api.claudeAccounts.list())
+
+              // Wake all tabs/panes after cold restart
+              const clickResumeIfVisible = async () => {
+                const btn = env.page.locator('[data-terminal-sleeping-pane] button:visible').filter({ hasText: /Resume this terminal|^Resume$/i }).first()
+                if (await btn.isVisible().catch(() => false)) {
+                  await btn.click({ force: true }).catch(() => {})
+                  await sleep(1500)
+                }
+              }
+              await clickResumeIfVisible()
+              const tabs = await env.page.locator('[data-tab-id]:visible').all()
+              for (const tab of tabs) {
+                await tab.click({ force: true, timeout: 2000 }).catch(() => {})
+                await sleep(1500)
+                await clickResumeIfVisible()
+              }
+              await sleep(2000)
+
+              // Wait for each terminal's agent to come back on B with the same conversation ID
+              const agyResumed = await env.waitAgyEvent((e) => e.event === 'terminal/start' && e.account === 'B' && e.conversationId === agyStart.conversationId, 25_000, agyBoot2Idx, 'k7 agy resumed').then((r) => r.hit, () => null)
+              const codexResumed = await env.waitEventFrom(env.codexLogPath, (e) => e.event === 'start' && e.account === 'B' && e.conversationId === codexStart.conversationId, 25_000, codexBoot2Idx, 'k7 codex resumed').then((r) => r.hit, () => null)
+              const claudeResumed = await env.waitEventFrom(env.claudeLogPath, (e) => e.event === 'start' && e.account === 'B' && e.conversationId === claudeStart.conversationId, 25_000, claudeBoot2Idx, 'k7 claude resumed').then((r) => r.hit, () => null)
+
+              // Screenshot showing restarted Orca
+              await env.snap('k7-restarted.png')
+
+              // Verify all 3 Antigravity saved logins still work after restart!
+              const postRestartLogins = {}
+              for (const tag of ['c', 'a', 'b']) {
+                await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids[tag], runningSessions: 'keep' })
+                const l = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+                const tok = env.readAgyTokenDisk()?.token?.access_token || ''
+                postRestartLogins[tag] = {
+                  selected: l.selectedAccountId === ids[tag],
+                  active: l.activeAccountId === ids[tag],
+                  tokenMatches: tok.includes(`acct-${tag}`)
+                }
+              }
+              const postLoginsOk = Object.values(postRestartLogins).every((c) => c.selected && c.active && c.tokenMatches)
+              const hostAfter = env.inspectTerminalHostProof()
+              const newHostPid =
+                hostBefore.hosts[0]?.pid && hostAfter.hosts[0]?.pid && hostBefore.hosts[0].pid !== hostAfter.hosts[0].pid
+              const stop2 = await env.stopGraceful()
+
+              const k7Passed =
+                listAfter.selectedAccountId === ids.b &&
+                listAfter.activeAccountId === ids.b &&
+                listAfter.accounts.length === 3 &&
+                cAfter?.displayName === 'Account C revised 10' &&
+                listAfter.accounts.filter((a) => a.signedOut || a.signedOutAt).length === 0 &&
+                codexListAfter?.activeAccountId === 'codex-acct-b' &&
+                claudeListAfter?.activeAccountId === 'claude-acct-b' &&
+                Boolean(agyResumed) &&
+                Boolean(codexResumed) &&
+                Boolean(claudeResumed) &&
+                postLoginsOk &&
+                hostAfter.allMatchPackaged &&
+                Boolean(newHostPid) &&
+                stop2.graceful
+
+              writeCaseResult('k7', {
+                case: 'K7',
+                passed: k7Passed,
+                selectionAfter: {
+                  agySelectedIsB: listAfter.selectedAccountId === ids.b,
+                  agyActiveIsB: listAfter.activeAccountId === ids.b,
+                  agyCount: listAfter.accounts.length,
+                  cName: cAfter?.displayName ?? null,
+                  codexActive: codexListAfter?.activeAccountId ?? null,
+                  claudeActive: claudeListAfter?.activeAccountId ?? null
+                },
+                terminalsAfter: {
+                  agy: agyResumed ? { account: agyResumed.account, convId: agyResumed.conversationId, resumed: agyResumed.resumed } : null,
+                  codex: codexResumed ? { account: codexResumed.account, convId: codexResumed.conversationId, resumed: codexResumed.resumed } : null,
+                  claude: claudeResumed ? { account: claudeResumed.account, convId: claudeResumed.conversationId, resumed: claudeResumed.resumed } : null
+                },
+                postRestartLogins,
+                hostBefore,
+                hostAfter,
+                newHostPid,
+                busProof: env.busProof,
+                standinProof: env.standinProof,
+                versions: env.appVersions,
+                sink: env.checkSinkClean(),
+                stop1,
+                stop2
+              })
+            } finally {
+              await env.cleanup()
+            }
+          }
+
+          // ============================================================
+          // K6 (Linux only): Choose B while its usage is being read and
+          //     agy renews its login: by hand (5), after a limit (5),
+          //     for a new chat (5), plus once with the read held (<= ~40s).
+          // ============================================================
+          async function runSingleK6Trial(mode, trialNum) {
+            const isStall = mode === 'stall'
+            const isManual = mode === 'manual' || isStall
+            const isChat = mode === 'chat'
+            const env = new CaseEnv(`k6-${mode}-${trialNum}`, { surface: 'chat', nativeChat: true, automaticAccountSwitching: true })
+            try {
+              env.prepareFiles()
+              const common = { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId }
+              const baseScenario = {
+                accounts: {
+                  A: { ...common, limitOnToken: 'TRIGGER_A', limitResetTargetMs: Date.now() + 4 * 86400_000, gemini5hRemaining: 0.85, geminiWeeklyRemaining: 0.36 },
+                  B: { ...common, gemini5hRemaining: 0.72, geminiWeeklyRemaining: 0.8 },
+                  C: { ...common, gemini5hRemaining: 0.53, geminiWeeklyRemaining: 0.52 }
+                }
+              }
+              env.writeScenario(baseScenario)
+              await env.launch('boot1')
+              await env.addRepo()
+              const ids = await env.seedAntigravityAccounts('a')
+
+              await env.page.evaluate(() => window.api.rateLimits.refreshAntigravity())
+              const launchChat = async (text) => {
+                const launched = await env.rpc('agent.launch', {
+                  agent: 'antigravity',
+                  target: { kind: 'existing', worktree: `path:${env.repoDir}` },
+                  surface: 'chat',
+                  sessionOptions: { model: MODEL_GEM.modelId },
+                  prompt: { text, delivery: 'submit' },
+                  presentation: 'focused'
+                })
+                return launched?.outcome?.sessionId || launched?.sessionId
+              }
+              const waitIdle = async (sessionId, timeoutMs = 20_000) => {
+                const dead = Date.now() + timeoutMs
+                let last = null
+                while (Date.now() < dead) {
+                  const show = await env.rpc('agent.show', { id: sessionId }).catch(() => null)
+                  last = show?.places?.[0]?.state ?? null
+                  if (last && last !== 'working' && last !== 'running') return last
+                  await sleep(300)
+                }
+                return last
+              }
+
+              let session = await launchChat(isChat ? 'HOLD_A confirm setup' : 'Confirm setup')
+              await env.waitAgyEvent((e) => e.account === 'A' && (e.action === 'reply' || e.event === 'held'), 25_000, 0, 'initial chat A')
+              if (!isChat) await waitIdle(session, 15_000)
+
+              if (isChat) {
+                env.writeScenario({ ...baseScenario, accounts: { ...baseScenario.accounts, B: { ...baseScenario.accounts.B, usageError: true } } })
+                await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b, runningSessions: 'keep' })
+                // Simulate external drift back to A on disk while B remains selected in Orca.
+                env.writeAgyToken('a', '1001', 1)
+              }
+
+              env.writeScenario({ ...baseScenario, rotate: 'B', holdMs: isStall ? 45_000 : 38_000 })
+              const probeFile = path.join(env.runDir, 'probe-start')
+              const started = new Promise((resolve, reject) => {
+                const t = setInterval(() => {
+                  if (fs.existsSync(probeFile)) {
+                    clearInterval(t)
+                    resolve()
+                  }
+                }, 40)
+                setTimeout(() => {
+                  clearInterval(t)
+                  reject(new Error('B usage probe did not start'))
+                }, 22_000).unref()
+              })
+              await env.page.evaluate(() => {
+                void window.api.rateLimits.fetchInactiveAntigravityAccounts(true)
+              })
+              await started
+
+              const reqStart = Date.now()
+              let done = false
+              const reqPromise = isManual
+                ? env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b, runningSessions: 'keep' })
+                : isChat
+                  ? launchChat('Check new conversation on B')
+                  : env.rpc('agent.send', { id: session, text: 'TRIGGER_A check status' }, true)
+              const wrapped = reqPromise.then(
+                (value) => ({ value }),
+                (err) => ({ error: String(err?.message || err) })
+              ).finally(() => {
+                done = true
+              })
+
+              if (!isManual && !isChat) {
+                await env.waitAgyEvent((e) => e.action === 'quota_limit' && e.account === 'A', 15_000, 0, 'quota hit A')
+              }
+              const { hit: renewal } = await env.waitAgyEvent((e) => e.event === 'renewed' && e.account === 'B', 8_000, 0, 'B renewal')
+
+              let earlySelection = false
+              if (!isStall) {
+                await sleep(Math.max(0, renewal.t + 2600 - Date.now()))
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END'
+                if (isManual && done) earlySelection = true
+                fs.writeFileSync(path.join(env.runDir, 'release'), '1')
+              }
+
+              const res = await wrapped
+              const elapsedMs = Date.now() - reqStart
+              if (res.error) throw new Error(`Request failed: ${res.error}`)
+
+              if (isChat) session = res.value
+              if (isManual) session = await launchChat('Confirm renewed B login')
+
+              await env.waitAgyEvent((e) => e.account === 'B' && (e.action === 'reply' || e.event === 'refused'), 55_000, 0, 'B reply')
+              const finalState = await waitIdle(session, 15_000)
+              const list = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+              const signedOut = list.accounts.filter((a) => a.signedOut || a.signedOutAt).map((a) => a.subject)
+              const evs = env.readAgyEvents()
+              const refused = evs.filter((e) => e.event === 'refused').length
+              const bReplies = evs.filter((e) => e.account === 'B' && e.action === 'reply').length
+              const acceptedRenewed = evs.some((e) => e.account === 'B' && e.event === 'accepted' && String(e.slot || '').includes('agy-sessions'))
+              const stop = await env.stopGraceful()
+
+              const stallOk = !isStall || (elapsedMs >= 25_000 && elapsedMs <= 42_000)
+              const passed =
+                !earlySelection &&
+                stallOk &&
+                acceptedRenewed &&
+                finalState === 'done' &&
+                refused === 0 &&
+                bReplies === 1 &&
+                list.selectedAccountId === ids.b &&
+                list.activeAccountId === ids.b &&
+                signedOut.length === 0 &&
+                stop.graceful
+
+              return {
+                mode,
+                trial: trialNum,
+                passed,
+                elapsedMs,
+                earlySelection,
+                acceptedRenewed,
+                finalState,
+                refused,
+                bReplies,
+                selectedIsB: list.selectedAccountId === ids.b,
+                activeIsB: list.activeAccountId === ids.b,
+                signedOut,
+                busProof: env.busProof,
+                sink: env.checkSinkClean(),
+                stop
+              }
+            } finally {
+              await env.cleanup()
+            }
+          }
+
+          async function runK6Manual() {
+            log('=== K6 (manual 5x + held read 1x) ===')
+            const manual = []
+            for (let i = 1; i <= 5; i++) manual.push(await runSingleK6Trial('manual', i))
+            const stall = await runSingleK6Trial('stall', 1)
+            writeCaseResult('k6-manual', {
+              case: 'K6-manual-stall',
+              passed: manual.every((r) => r.passed) && stall.passed,
+              manualPassed: `${manual.filter((r) => r.passed).length}/5`,
+              stallPassed: stall.passed,
+              stallElapsedMs: stall.elapsedMs,
+              manual,
+              stall
+            })
+          }
+
+          async function runK6LimitChat() {
+            log('=== K6 (limit 5x + new chat 5x) ===')
+            const limit = []
+            for (let i = 1; i <= 5; i++) limit.push(await runSingleK6Trial('limit', i))
+            const chat = []
+            for (let i = 1; i <= 5; i++) chat.push(await runSingleK6Trial('chat', i))
+            writeCaseResult('k6-limit-chat', {
+              case: 'K6-limit-chat',
+              passed: limit.every((r) => r.passed) && chat.every((r) => r.passed),
+              limitPassed: `${limit.filter((r) => r.passed).length}/5`,
+              chatPassed: `${chat.filter((r) => r.passed).length}/5`,
+              limit,
+              chat
+            })
+          }
+
+          async function main() {
+            const runners = {
+              k1: runK1,
+              k2: runK2,
+              k3: runK3,
+              k4: runK4,
+              'k5-k7': runK5AndK7,
+              'k6-manual': runK6Manual,
+              'k6-limit-chat': runK6LimitChat
+            }
+            const toRun = casesFilter.length ? casesFilter : Object.keys(runners)
+            for (const name of toRun) {
+              if (!runners[name]) throw new Error(`Unknown case: ${name}`)
+              await runners[name]()
+            }
+          }
+
+          main().catch((err) => {
+            log(`FATAL: ${err?.stack || err}`)
+            process.exit(1)
+          })
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> standin-agy.mjs <<'END'
+          #!/usr/bin/env node
+          import crypto from 'node:crypto'
+          import { execFileSync } from 'node:child_process'
+          import fs from 'node:fs'
+          import path from 'node:path'
+          import readline from 'node:readline'
+
+          try {
+            process.title = 'agy'
+            fs.writeFileSync('/proc/self/comm', 'agy')
+          } catch {}
+
+          const argv = process.argv.slice(2)
+
+          function opt(names) {
+            for (const n of names) {
+              const eq = argv.find((a) => a.startsWith(`${n}=`))
+              if (eq !== undefined) return eq.slice(n.length + 1)
+              const i = argv.indexOf(n)
+              if (i >= 0 && i + 1 < argv.length) return argv[i + 1]
+            }
+            return undefined
+          }
+
+          const homeDir = process.env.HOME || ''
+          const geminiDir = opt(['--gemini-dir', '--gemini_dir']) || path.join(homeDir, '.gemini')
+          const appDataDirArg = opt(['--app-data-dir', '--app_data_dir']) || 'antigravity-cli'
+          const storeDir = path.isAbsolute(appDataDirArg) ? appDataDirArg : path.join(geminiDir, appDataDirArg)
+          const runDir = fs.realpathSync(path.dirname(process.argv[1]) + '/..')
+
+          function ensureInsideRunDir(file) {
+            let f = path.resolve(file)
+            while (!fs.existsSync(f)) {
+              const parent = path.dirname(f)
+              if (parent === f) break
+              f = parent
+            }
+            const real = fs.realpathSync(f)
+            if (real !== runDir && !real.startsWith(`${runDir}/`)) {
+              throw new Error(`Outside fixture root: ${file}`)
+            }
+          }
+
+          for (const f of [homeDir, storeDir, process.env.CHECK_AGY_LOG || runDir, process.env.CHECK_AGY_SCENARIO || runDir]) {
+            ensureInsideRunDir(f)
+          }
+
+          const logPath = process.env.CHECK_AGY_LOG || path.join(runDir, 'agy-events.jsonl')
+          const scenarioPath = process.env.CHECK_AGY_SCENARIO || path.join(runDir, 'agy-scenario.json')
+          const seqPath = path.join(runDir, '.agy-seq')
+
+          function nextSeq(prefix) {
+            let n = 1
+            try {
+              const fd = fs.openSync(seqPath, 'a+')
+              try {
+                const raw = fs.readFileSync(fd, 'utf8').trim()
+                n = (raw ? raw.split('\n').length : 0) + 1
+                fs.writeSync(fd, '1\n')
+              } finally {
+                fs.closeSync(fd)
+              }
+            } catch {
+              n = Math.floor(Math.random() * 1e6)
+            }
+            return `${prefix}-${n}`
+          }
+
+          const procId = nextSeq('agy')
+
+          function readAccountFromDisk() {
+            try {
+              const tokenPath = path.join(storeDir, 'antigravity-oauth-token')
+              ensureInsideRunDir(tokenPath)
+              if (!fs.existsSync(tokenPath)) {
+                return { tag: 'none', sub: null, email: null, accessToken: null, refreshToken: null, expiry: null }
+              }
+              const parsed = JSON.parse(fs.readFileSync(tokenPath, 'utf8'))
+              const at = parsed?.token?.access_token || ''
+              const rt = parsed?.token?.refresh_token || ''
+              const expiry = parsed?.token?.expiry || null
+              let sub = null
+              let email = parsed?.email || null
+              const idTok = parsed?.id_token || parsed?.token?.id_token
+              if (typeof idTok === 'string' && idTok.split('.').length === 3) {
+                try {
+                  const claims = JSON.parse(Buffer.from(idTok.split('.')[1], 'base64url').toString('utf8'))
+                  if (typeof claims.sub === 'string') sub = claims.sub
+                  if (typeof claims.email === 'string') email = claims.email
+                } catch {}
+              }
+              let tag = 'unknown'
+              if (sub === '1001' || at.includes('acct-a')) tag = 'A'
+              else if (sub === '1002' || at.includes('acct-b')) tag = 'B'
+              else if (sub === '1003' || at.includes('acct-c')) tag = 'C'
+              else if (sub === '1004' || at.includes('acct-d')) tag = 'D'
+              return { tag, sub, email, accessToken: at, refreshToken: rt, expiry }
+            } catch {
+              return { tag: 'error', sub: null, email: null, accessToken: null, refreshToken: null, expiry: null }
+            }
+          }
+
+          // Read the machine login once when this process starts.
+          const startupAccount = readAccountFromDisk()
+
+          function readScenario() {
+            try {
+              if (fs.existsSync(scenarioPath)) return JSON.parse(fs.readFileSync(scenarioPath, 'utf8'))
+            } catch {}
+            return {}
+          }
+
+          function logEvent(event, extra = {}) {
+            try {
+              fs.mkdirSync(path.dirname(logPath), { recursive: true })
+              const entry = {
+                t: Date.now(),
+                id: procId,
+                pid: process.pid,
+                account: startupAccount.tag,
+                refreshToken: startupAccount.refreshToken,
+                slot: path.relative(runDir, storeDir),
+                event,
+                ...extra
+              }
+              fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`)
+            } catch {}
+          }
+
+          // Helper mode: refresh the current token file on disk with a new generation.
+          if (argv[0] === 'refresh-token') {
+            const gen = argv[1] || String(Date.now())
+            const tokenPath = path.join(storeDir, 'antigravity-oauth-token')
+            const parsed = JSON.parse(fs.readFileSync(tokenPath, 'utf8'))
+            const baseTag = startupAccount.tag.toLowerCase()
+            parsed.token.access_token = `at-acct-${baseTag}-gen-${gen}`
+            parsed.token.refresh_token = `rt-acct-${baseTag}-gen-${gen}`
+            parsed.token.expiry = '2035-01-01T00:00:00Z'
+            fs.writeFileSync(tokenPath, JSON.stringify(parsed), { mode: 0o600 })
+            logEvent('refreshed_in_place', { gen })
+            process.exit(0)
+          }
+
+          if (argv.includes('login')) {
+            logEvent('login_hold', { argv })
+            process.stdout.write('Open this URL to sign in: https://accounts.example.invalid/auth?state=hold\n')
+            const keep = setInterval(() => {}, 60_000)
+            process.stdin.resume()
+            process.on('SIGTERM', () => {
+              clearInterval(keep)
+              logEvent('login_hold_sigterm')
+              process.exit(0)
+            })
+            await new Promise(() => {})
+          }
+
+          if (argv.includes('--version') || argv.includes('-v')) {
+            logEvent('version', { argv })
+            process.stdout.write('1.6.5\n')
+            process.exit(0)
+          }
+
+          const owner = startupAccount.tag
+          const tokenFile = path.join(storeDir, 'antigravity-oauth-token')
+          const settings = readScenario()
+          const markerPath = path.join(runDir, `rotated-${owner}`)
+
+          // Refuse an old login once it has been renewed, and handle held renewal during usage read.
+          if (['A', 'B', 'C', 'D'].includes(owner) && fs.existsSync(tokenFile)) {
+            const data = JSON.parse(fs.readFileSync(tokenFile, 'utf8'))
+            if (fs.existsSync(markerPath)) {
+              const requiredRefresh = fs.readFileSync(markerPath, 'utf8').trim()
+              if (requiredRefresh && startupAccount.refreshToken !== requiredRefresh) {
+                logEvent('refused', { requiredRefresh, hadRefresh: startupAccount.refreshToken })
+                process.stderr.write('Please sign in again.\n')
+                process.exit(1)
+              }
+              logEvent('accepted', { refreshToken: startupAccount.refreshToken })
+            }
+            if (
+              owner === settings.rotate &&
+              storeDir.includes('antigravity-usage') &&
+              !fs.existsSync(markerPath) &&
+              (argv.includes('usage') || argv.includes('/usage'))
+            ) {
+              const renewTag = settings.renewTag || 'renewed'
+              logEvent('probe-start', { argv })
+              fs.writeFileSync(path.join(runDir, 'probe-start'), '1')
+              await new Promise((r) => setTimeout(r, 150))
+              const newRefresh = `${data.token.refresh_token}-${renewTag}`
+              const newAccess = `${data.token.access_token}-${renewTag}`
+              data.token.refresh_token = newRefresh
+              data.token.access_token = newAccess
+              data.token.expiry = '2035-01-01T00:00:00Z'
+              fs.writeFileSync(tokenFile, JSON.stringify(data), { mode: 0o600 })
+              fs.writeFileSync(markerPath, `${newRefresh}\n`)
+              logEvent('renewed', { newRefresh })
+              const holdMs = Number(settings.holdMs || 38_000)
+              const until = Date.now() + holdMs
+              while (!fs.existsSync(path.join(runDir, 'release')) && Date.now() < until) {
+                await new Promise((r) => setTimeout(r, 35))
+              }
+              logEvent('released')
+            }
+          }
+
+          const MODEL_GEM = { modelId: 'gemini-3-pro-m', name: 'Gemini 3 Pro M' }
+          const MODEL_3P = { modelId: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5' }
+
+          function modelQuotaGroup(modelId) {
+            const m = String(modelId || '').trim()
+            if (/^(?:anthropic\/|openai\/)?(?:claude-|gpt-|o[134](?:-|$))/i.test(m)) return '3p'
+            return 'gemini'
+          }
+
+          function accountConfig(tag) {
+            const sc = readScenario()
+            return {
+              models: [MODEL_GEM, MODEL_3P],
+              currentModelId: MODEL_GEM.modelId,
+              ...(sc.accounts?.[tag] || {})
+            }
+          }
+
+          function formatResetSpec(cfg) {
+            if (typeof cfg.limitResetTargetMs === 'number' && Number.isFinite(cfg.limitResetTargetMs)) {
+              const secs = Math.max(2, Math.floor((cfg.limitResetTargetMs - Date.now()) / 1000))
+              return `${secs}s`
+            }
+            return cfg.limitResetText || '96h0m0s'
+          }
+
+          function shouldHitLimit(cfg, promptText, modelId) {
+            const grp = modelQuotaGroup(modelId)
+            if (Array.isArray(cfg.limitGroups) && !cfg.limitGroups.includes(grp)) return false
+            if (cfg.limitAlways) return true
+            if (typeof cfg.limitOnToken === 'string' && promptText.includes(cfg.limitOnToken)) return true
+            if (Array.isArray(cfg.limitOnToken) && cfg.limitOnToken.some((tok) => promptText.includes(tok))) return true
+            if (cfg.limitOnTrigger && promptText.includes('TRIGGER_LIMIT')) return true
+            if (
+              cfg.limitOnContinue &&
+              (promptText.includes('Continue where you left off') || /^continue\b/i.test(promptText.trim()))
+            ) {
+              return true
+            }
+            return false
+          }
+
+          function quotaNoticeText(modelId, resetSpec) {
+            if (modelQuotaGroup(modelId) === '3p') {
+              return `⚠ Third-party quota reached. Please upgrade your subscription to increase your limits. Resets in ${resetSpec}.`
+            }
+            return `⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in ${resetSpec}.`
+          }
+
+          function transcriptFilePath(sessionId) {
+            return path.join(storeDir, 'brain', sessionId, '.system_generated', 'logs', 'transcript_full.jsonl')
+          }
+
+          function readTranscriptTokens(sessionId) {
+            try {
+              const p = transcriptFilePath(sessionId)
+              if (!fs.existsSync(p)) return { found: false, tokens: [] }
+              const raw = fs.readFileSync(p, 'utf8')
+              const tokens = []
+              for (const tok of ['CTX_ALPHA', 'CTX_TERM', 'CTX_WORKER']) {
+                if (raw.includes(tok)) tokens.push(tok)
+              }
+              return { found: true, tokens }
+            } catch {
+              return { found: false, tokens: [] }
+            }
+          }
+
+          function appendTranscript(sessionId, cwd, role, text, stepIndex) {
+            try {
+              const logsDir = path.join(storeDir, 'brain', sessionId, '.system_generated', 'logs')
+              fs.mkdirSync(logsDir, { recursive: true })
+              const row =
+                role === 'user'
+                  ? {
+                      step_index: stepIndex,
+                      source: 'USER_EXPLICIT',
+                      type: 'USER_INPUT',
+                      created_at: new Date().toISOString(),
+                      content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>`
+                    }
+                  : {
+                      step_index: stepIndex,
+                      source: 'MODEL',
+                      type: 'PLANNER_RESPONSE',
+                      created_at: new Date().toISOString(),
+                      content: text
+                    }
+              const line = `${JSON.stringify(row)}\n`
+              fs.appendFileSync(path.join(logsDir, 'transcript_full.jsonl'), line)
+              fs.appendFileSync(path.join(logsDir, 'transcript.jsonl'), line)
+              if (role === 'user') {
+                fs.appendFileSync(
+                  path.join(storeDir, 'history.jsonl'),
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> standin-agy.mjs <<'END'
+                  `${JSON.stringify({ conversationId: sessionId, workspace: cwd, display: text.slice(0, 200), timestamp: Date.now() })}\n`
+                )
+              }
+            } catch {}
+          }
+
+          // Usage mode
+          if (argv.includes('usage') || argv.includes('/usage')) {
+            const sc = readScenario()
+            const acctCfg = sc.accounts?.[owner] || {}
+            const usageLogFile = opt(['--log-file'])
+            if (usageLogFile) {
+              try {
+                fs.mkdirSync(path.dirname(usageLogFile), { recursive: true })
+                fs.appendFileSync(
+                  usageLogFile,
+                  `auth_method=consumer email=${startupAccount.email || `${owner.toLowerCase()}@example.invalid`}\n`
+                )
+              } catch {}
+            }
+            if (acctCfg.usageError) {
+              logEvent('usage', { argv, error: true })
+              process.stderr.write('Failed to fetch usage\n')
+              process.exit(1)
+            }
+            const spent = Boolean(acctCfg.usageSpent)
+            const defaultRem =
+              typeof acctCfg.usageRemainingFraction === 'number'
+                ? acctCfg.usageRemainingFraction
+                : spent
+                  ? 0.0
+                  : 0.85
+            const g5h = typeof acctCfg.gemini5hRemaining === 'number' ? acctCfg.gemini5hRemaining : defaultRem
+            const gWk = typeof acctCfg.geminiWeeklyRemaining === 'number' ? acctCfg.geminiWeeklyRemaining : spent ? 0.0 : 0.8
+            const tp5h = typeof acctCfg.tp5hRemaining === 'number' ? acctCfg.tp5hRemaining : 0.85
+            const tpWk = typeof acctCfg.tpWeeklyRemaining === 'number' ? acctCfg.tpWeeklyRemaining : 0.85
+            const g5hResetIso = new Date(Date.now() + 5 * 3600 * 1000).toISOString()
+            const gWkResetIso =
+              typeof acctCfg.limitResetTargetMs === 'number'
+                ? new Date(acctCfg.limitResetTargetMs).toISOString()
+                : new Date(Date.now() + 96 * 3600 * 1000).toISOString()
+            const payload = {
+              status: 'SUCCESS',
+              command: {
+                name: 'usage',
+                data: {
+                  groups: [
+                    {
+                      name: 'Gemini',
+                      buckets: [
+                        { id: 'gemini-5h', name: '5-hour', window: '5h', remaining_fraction: g5h, reset_time: g5hResetIso },
+                        { id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: gWk, reset_time: gWkResetIso }
+                      ]
+                    },
+                    {
+                      name: 'Third-party',
+                      buckets: [
+                        { id: '3p-5h', name: '5-hour', window: '5h', remaining_fraction: tp5h, reset_time: g5hResetIso },
+                        { id: '3p-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: tpWk, reset_time: gWkResetIso }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+            logEvent('usage', { argv, g5h, gWk })
+            process.stdout.write(`${JSON.stringify(payload)}\n`)
+            process.exit(0)
+          }
+
+          // Interactive terminal mode
+          if (!argv.includes('acp')) {
+            const resumedArg = opt(['--conversation', '--resume'])
+            const conversationId = resumedArg || crypto.randomUUID()
+            const cfgInit = accountConfig(owner)
+            const currentModel = opt(['--model', '-m']) || cfgInit.currentModelId || MODEL_GEM.modelId
+            const initialPrompt = opt(['--prompt-interactive', '-p', '--prompt'])
+            const cwd = process.cwd()
+            let stepIndex = resumedArg ? 2 : 0
+            let turnCount = 0
+
+            logEvent('terminal/start', {
+              argv,
+              conversationId,
+              model: currentModel,
+              resumed: Boolean(resumedArg),
+              paneKey: process.env.ORCA_PANE_KEY || null
+            })
+
+            function drawIdleComposer() {
+              process.stdout.write(
+                `\nAntigravity CLI 1.6.5 (Account ${owner}, ${currentModel})\n` +
+                  `────────────────────────────────────────\n` +
+                  `> \n` +
+                  `────────────────────────────────────────\n` +
+                  `? for shortcuts\n`
+              )
+            }
+
+            function invokeOrcaHook(eventName, payload) {
+              const hookScript = path.join(homeDir, '.orca', 'agent-hooks', 'antigravity-hook.sh')
+              if (!fs.existsSync(hookScript)) {
+                logEvent('terminal/hook_missing', { eventName })
+                return
+              }
+              try {
+                execFileSync('/bin/sh', [hookScript], {
+                  input: JSON.stringify(payload),
+                  env: { ...process.env, ORCA_ANTIGRAVITY_EVENT: eventName },
+                  stdio: ['pipe', 'ignore', 'ignore'],
+                  timeout: 5000
+                })
+                logEvent('terminal/hook', {
+                  eventName,
+                  conversationId,
+                  terminationReason: payload.terminationReason || null
+                })
+              } catch (err) {
+                logEvent('terminal/hook_error', { eventName, error: String(err) })
+              }
+            }
+
+            function runTerminalTurn(rawText) {
+              const promptText = rawText
+                .replace(/\x1b\[200~/g, '')
+                .replace(/\x1b\[201~/g, '')
+                .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+                .replace(/\r/g, '')
+                .trim()
+              if (!promptText) return
+              if (promptText === '/exit' || promptText === '/quit') {
+                logEvent('terminal/exit_cmd', { conversationId })
+                process.exit(0)
+              }
+
+              const cfg = accountConfig(owner)
+              turnCount += 1
+              const hitLimit = shouldHitLimit(cfg, promptText, currentModel)
+              const tPath = transcriptFilePath(conversationId)
+              const prior = readTranscriptTokens(conversationId)
+              appendTranscript(conversationId, cwd, 'user', promptText, stepIndex++)
+
+              logEvent('terminal/prompt', {
+                conversationId,
+                model: currentModel,
+                turnCount,
+                resumed: Boolean(resumedArg),
+                promptPreview: promptText.slice(0, 240),
+                priorTranscriptFound: prior.found,
+                action: hitLimit ? 'quota_limit' : 'reply',
+                paneKey: process.env.ORCA_PANE_KEY || null
+              })
+
+              invokeOrcaHook('PreInvocation', {
+                conversationId,
+                model: currentModel,
+                transcriptPath: tPath,
+                lastUserInput: promptText
+              })
+
+              setTimeout(() => {
+                if (hitLimit) {
+                  const notice = quotaNoticeText(currentModel, formatResetSpec(cfg))
+                  process.stdout.write(`\n${notice}\n`)
+                  invokeOrcaHook('Stop', {
+                    conversationId,
+                    model: currentModel,
+                    transcriptPath: tPath,
+                    fullyIdle: true,
+                    terminationReason: 'ERROR',
+                    error: notice
+                  })
+                  drawIdleComposer()
+                  return
+                }
+                const replyText = `Terminal reply on Account ${owner} (${conversationId}).`
+                appendTranscript(conversationId, cwd, 'assistant', replyText, stepIndex++)
+                process.stdout.write(`\n${replyText}\n`)
+                invokeOrcaHook('Stop', {
+                  conversationId,
+                  model: currentModel,
+                  transcriptPath: tPath,
+                  fullyIdle: true,
+                  terminationReason: 'COMPLETED'
+                })
+                drawIdleComposer()
+              }, 150)
+            }
+
+            drawIdleComposer()
+            if (initialPrompt) {
+              setTimeout(() => runTerminalTurn(initialPrompt), 300)
+            }
+
+            let buf = ''
+            let inPaste = false
+            let pasteBuf = ''
+            process.stdin.setEncoding('utf8')
+            process.stdin.on('data', (chunk) => {
+              buf += chunk
+              while (buf.length > 0) {
+                if (inPaste) {
+                  const endIdx = buf.indexOf('\x1b[201~')
+                  if (endIdx < 0) {
+                    pasteBuf += buf
+                    buf = ''
+                    break
+                  }
+                  pasteBuf += buf.slice(0, endIdx)
+                  buf = buf.slice(endIdx + 6)
+                  inPaste = false
+                  continue
+                }
+                const startIdx = buf.indexOf('\x1b[200~')
+                const nlIdx = buf.search(/[\r\n]/)
+                if (startIdx >= 0 && (nlIdx < 0 || startIdx < nlIdx)) {
+                  pasteBuf += buf.slice(0, startIdx)
+                  buf = buf.slice(startIdx + 6)
+                  inPaste = true
+                  continue
+                }
+                if (nlIdx < 0) break
+                const line = pasteBuf + buf.slice(0, nlIdx)
+                pasteBuf = ''
+                buf = buf.slice(nlIdx + 1)
+                if (line.trim()) runTerminalTurn(line)
+              }
+            })
+            process.stdin.on('end', () => {
+              logEvent('terminal/stdin_close', { conversationId })
+              process.exit(0)
+            })
+            process.stdin.resume()
+            for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+              process.on(sig, () => {
+                logEvent(`terminal/${sig.toLowerCase()}`, { conversationId })
+                process.exit(0)
+              })
+            }
+            await new Promise(() => {})
+          }
+
+          // ACP mode over stdio
+          const sessions = new Map()
+          const buildModeOption = (v = 'default') => ({
+            id: 'mode',
+            name: 'Mode',
+            category: 'mode',
+            type: 'select',
+            currentValue: v,
+            options: [...new Set(['default', 'plan', 'bypassPermissions', 'ask', 'auto', v])].map((x) => ({
+              value: x,
+              name: x
+            }))
+          })
+          const send = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`)
+          const reply = (id, result) => send({ jsonrpc: '2.0', id, result })
+          const fail = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } })
+          const notify = (method, params) => send({ jsonrpc: '2.0', method, params })
+
+          logEvent('acp/start', { argv })
+          const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+          rl.on('line', (line) => {
+            const trimmed = line.trim()
+            if (!trimmed) return
+            let msg
+            try {
+              msg = JSON.parse(trimmed)
+            } catch {
+              return
+            }
+            if (msg.id === undefined) return
+            const cfg = accountConfig(owner)
+            const method = msg.method
+            const params = msg.params || {}
+
+            if (method === 'initialize') {
+              logEvent('initialize')
+              reply(msg.id, {
+                protocolVersion: 1,
+                agentCapabilities: {
+                  loadSession: true,
+                  promptCapabilities: {},
+                  sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, fork: {} },
+                  mcpCapabilities: { http: true },
+                  _meta: { antigravity: { systemPrompt: { append: true } } }
+                },
+                agentInfo: { name: 'Antigravity ACP Server', version: '1.6.5' },
+                authMethods: []
+              })
+              return
+            }
+            if (method === 'session/list') {
+              if (owner === 'none') {
+                fail(msg.id, -32000, 'Authentication required')
+                return
+              }
+              reply(msg.id, { sessions: [...sessions.entries()].map(([sessionId, s]) => ({ sessionId, cwd: s.cwd })) })
+              return
+            }
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> standin-agy.mjs <<'END'
+            if (method === 'session/new') {
+              const sid = crypto.randomUUID()
+              sessions.set(sid, { cwd: params.cwd || process.cwd(), currentModelId: cfg.currentModelId, mode: 'default', turnCount: 0, stepIndex: 0 })
+              logEvent('session/new', { sessionId: sid })
+              reply(msg.id, {
+                sessionId: sid,
+                configOptions: [buildModeOption('default')],
+                models: { availableModels: cfg.models, currentModelId: cfg.currentModelId }
+              })
+              return
+            }
+            if (method === 'session/load' || method === 'session/resume') {
+              const sid = params.sessionId
+              const existing = sessions.get(sid)
+              const tr = readTranscriptTokens(sid)
+              sessions.set(sid, {
+                cwd: params.cwd || existing?.cwd || process.cwd(),
+                currentModelId: cfg.currentModelId,
+                mode: existing?.mode || 'default',
+                turnCount: existing?.turnCount ?? 1,
+                stepIndex: existing?.stepIndex ?? 2,
+                priorTranscriptFound: tr.found
+              })
+              logEvent(method, { sessionId: sid, priorTranscriptFound: tr.found })
+              reply(msg.id, {
+                configOptions: [buildModeOption(existing?.mode || 'default')],
+                models: { availableModels: cfg.models, currentModelId: cfg.currentModelId }
+              })
+              return
+            }
+            if (method === 'session/set_model') {
+              const s = sessions.get(params.sessionId)
+              if (s) s.currentModelId = params.modelId
+              reply(msg.id, {})
+              return
+            }
+            if (method === 'session/set_config_option') {
+              const s = sessions.get(params.sessionId)
+              if (s && params.configId === 'mode') s.mode = params.value
+              if (s && params.configId === 'model') s.currentModelId = params.value
+              reply(msg.id, { configOptions: [buildModeOption(s?.mode || 'default')] })
+              return
+            }
+            if (method === 'session/prompt') {
+              const sid = params.sessionId
+              const s = sessions.get(sid) || { cwd: process.cwd(), currentModelId: cfg.currentModelId, turnCount: 0, stepIndex: 0 }
+              sessions.set(sid, s)
+              const promptText = (Array.isArray(params.prompt) ? params.prompt : [])
+                .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+                .map((b) => b.text)
+                .join('\n')
+              s.turnCount += 1
+              const hitLimit = shouldHitLimit(cfg, promptText, s.currentModelId)
+              logEvent('session/prompt', {
+                sessionId: sid,
+                model: s.currentModelId,
+                turnCount: s.turnCount,
+                promptPreview: promptText.slice(0, 240),
+                action: hitLimit ? 'quota_limit' : 'reply'
+              })
+              notify('session/update', { sessionId: sid, update: { sessionUpdate: 'usage_update', used: 10, size: 1048576 } })
+              notify('session/update', { sessionId: sid, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: promptText } } })
+              if (promptText.includes('HOLD_A') && owner === 'A') {
+                logEvent('held', { sessionId: sid })
+                return
+              }
+              if (hitLimit) {
+                const notice = quotaNoticeText(s.currentModelId, formatResetSpec(cfg))
+                notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n${notice}\n` } } })
+                reply(msg.id, { stopReason: 'end_turn' })
+                return
+              }
+              const replyText = `Completed on Account ${owner} (${sid}).`
+              appendTranscript(sid, s.cwd, 'user', promptText, s.stepIndex++)
+              appendTranscript(sid, s.cwd, 'assistant', replyText, s.stepIndex++)
+              notify('session/update', { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: replyText } } })
+              reply(msg.id, { stopReason: 'end_turn', usage: { inputTokens: 20, outputTokens: 12, totalTokens: 32 } })
+              return
+            }
+            reply(msg.id, {})
+          })
+          rl.on('close', () => process.exit(0))
+          process.on('SIGTERM', () => process.exit(0))
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> standin-codex.mjs <<'END'
+          #!/usr/bin/env node
+          import crypto from 'node:crypto'
+          import { execFileSync } from 'node:child_process'
+          import fs from 'node:fs'
+          import path from 'node:path'
+
+          try {
+            process.title = 'codex'
+            fs.writeFileSync('/proc/self/comm', 'codex')
+          } catch {}
+
+          const argv = process.argv.slice(2)
+          if (argv.includes('--version') || argv.includes('-v')) {
+            process.stdout.write('codex-cli 0.177.3\n')
+            process.exit(0)
+          }
+
+          const homeDir = process.env.HOME || ''
+          const codexHome = process.env.CODEX_HOME || path.join(homeDir, '.codex')
+          const runDir = fs.realpathSync(path.dirname(process.argv[1]) + '/..')
+          const logPath = process.env.CHECK_CODEX_LOG || path.join(runDir, 'codex-events.jsonl')
+
+          function readStartupAccount() {
+            try {
+              const authPath = path.join(codexHome, 'auth.json')
+              if (!fs.existsSync(authPath)) return { account: 'none', email: null, codexHome }
+              const raw = JSON.parse(fs.readFileSync(authPath, 'utf8'))
+              const acctId = raw?.tokens?.account_id || ''
+              const idTok = raw?.tokens?.id_token || ''
+              let email = null
+              if (typeof idTok === 'string' && idTok.split('.').length === 3) {
+                try {
+                  email = JSON.parse(Buffer.from(idTok.split('.')[1], 'base64url').toString('utf8')).email || null
+                } catch {}
+              }
+              let account = 'unknown'
+              if (acctId.includes('acct_a') || codexHome.includes('codex-acct-a')) account = 'A'
+              else if (acctId.includes('acct_b') || codexHome.includes('codex-acct-b')) account = 'B'
+              else if (acctId.includes('system')) account = 'System'
+              return { account, email, codexHome }
+            } catch {
+              return { account: 'error', email: null, codexHome }
+            }
+          }
+
+          const startup = readStartupAccount()
+
+          function logEvent(event, extra = {}) {
+            try {
+              fs.mkdirSync(path.dirname(logPath), { recursive: true })
+              fs.appendFileSync(
+                logPath,
+                `${JSON.stringify({
+                  t: Date.now(),
+                  pid: process.pid,
+                  account: startup.account,
+                  email: startup.email,
+                  codexHome: path.relative(runDir, startup.codexHome),
+                  paneKey: process.env.ORCA_PANE_KEY || null,
+                  event,
+                  ...extra
+                })}\n`
+              )
+            } catch {}
+          }
+
+          let resumedId = null
+          let initialPrompt = null
+          const resumeIdx = argv.indexOf('resume')
+          if (resumeIdx >= 0 && argv[resumeIdx + 1] && !argv[resumeIdx + 1].startsWith('-')) {
+            resumedId = argv[resumeIdx + 1]
+            for (let i = resumeIdx + 2; i < argv.length; i++) {
+              if (!argv[i].startsWith('-')) {
+                initialPrompt = argv[i]
+                break
+              }
+            }
+          } else {
+            for (let i = 0; i < argv.length; i++) {
+              const a = argv[i]
+              if (a.startsWith('-')) {
+                if (['-m', '--model', '-c', '--config', '-C', '--cd', '-s', '--sandbox', '-a', '--ask-for-approval'].includes(a)) i++
+                continue
+              }
+              initialPrompt = a
+              break
+            }
+          }
+
+          const conversationId = resumedId || crypto.randomUUID()
+          const cwd = process.cwd()
+
+          function rolloutPathFor(id) {
+            const dir = path.join(codexHome, 'sessions', '2026', '12', '30')
+            fs.mkdirSync(dir, { recursive: true })
+            const existing = fs.readdirSync(dir).find((f) => f.endsWith(`-${id}.jsonl`))
+            if (existing) return path.join(dir, existing)
+            return path.join(dir, `rollout-2026-12-30T13-00-00-${id}.jsonl`)
+          }
+
+          const transcriptPath = rolloutPathFor(conversationId)
+
+          function appendRollout(role, text) {
+            try {
+              if (!fs.existsSync(transcriptPath)) {
+                fs.writeFileSync(
+                  transcriptPath,
+                  `${JSON.stringify({ type: 'session_meta', payload: { id: conversationId, cwd, timestamp: new Date().toISOString() } })}\n`
+                )
+              }
+              fs.appendFileSync(
+                transcriptPath,
+                `${JSON.stringify({ type: 'response_item', payload: { role, content: [{ type: 'input_text', text }] } })}\n`
+              )
+            } catch {}
+          }
+
+          function invokeCodexHook(eventName, extra = {}) {
+            const candidates = [
+              process.env.ORCA_AGENT_HOOK_ROOT && path.join(process.env.ORCA_AGENT_HOOK_ROOT, 'agent-hooks', 'codex-hook.sh'),
+              path.join(homeDir, '.orca', 'agent-hooks', 'codex-hook.sh')
+            ].filter(Boolean)
+            const hookScript = candidates.find((p) => fs.existsSync(p))
+            if (!hookScript) {
+              logEvent('hook_missing', { eventName })
+              return
+            }
+            try {
+              execFileSync('/bin/sh', [hookScript], {
+                input: JSON.stringify({
+                  hook_event_name: eventName,
+                  session_id: conversationId,
+                  transcript_path: transcriptPath,
+                  cwd,
+                  ...extra
+                }),
+                env: process.env,
+                stdio: ['pipe', 'ignore', 'ignore'],
+                timeout: 5000
+              })
+              logEvent('hook', { eventName, conversationId })
+            } catch (err) {
+              logEvent('hook_error', { eventName, error: String(err) })
+            }
+          }
+
+          function drawPrompt() {
+            process.stdout.write(`\nCodex stand-in (Account ${startup.account}, ${conversationId})\n> `)
+          }
+
+          logEvent('start', { argv, conversationId, resumed: Boolean(resumedId) })
+          appendRollout('system', `started account=${startup.account}`)
+          invokeCodexHook('SessionStart', { source: resumedId ? 'resume' : 'startup' })
+          drawPrompt()
+
+          function handlePrompt(raw) {
+            const text = raw
+              .replace(/\x1b\[200~/g, '')
+              .replace(/\x1b\[201~/g, '')
+              .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+              .replace(/\r/g, '')
+              .trim()
+            if (!text) return
+            if (text === '/exit' || text === '/quit') {
+              logEvent('exit_cmd', { conversationId })
+              process.exit(0)
+            }
+            appendRollout('user', text)
+            logEvent('prompt', { conversationId, resumed: Boolean(resumedId), text: text.slice(0, 200) })
+            invokeCodexHook('UserPromptSubmit', { prompt: text })
+            setTimeout(() => {
+              const reply = `Codex reply on Account ${startup.account} (${conversationId})`
+              appendRollout('assistant', reply)
+              process.stdout.write(`\n${reply}\n`)
+              invokeCodexHook('Stop', { last_assistant_message: reply })
+              drawPrompt()
+            }, 120)
+          }
+
+          if (initialPrompt) {
+            setTimeout(() => handlePrompt(initialPrompt), 250)
+          }
+
+          let buf = ''
+          process.stdin.setEncoding('utf8')
+          process.stdin.on('data', (chunk) => {
+            buf += chunk
+            let nl
+            while ((nl = buf.search(/[\r\n]/)) >= 0) {
+              const line = buf.slice(0, nl)
+              buf = buf.slice(nl + 1)
+              if (line.trim()) handlePrompt(line)
+            }
+          })
+          process.stdin.on('end', () => {
+            logEvent('stdin_close', { conversationId })
+            process.exit(0)
+          })
+          process.stdin.resume()
+          for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+            process.on(sig, () => {
+              logEvent(sig.toLowerCase(), { conversationId })
+              process.exit(0)
+            })
+          }
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> standin-claude.mjs <<'END'
+          #!/usr/bin/env node
+          import crypto from 'node:crypto'
+          import { execFileSync } from 'node:child_process'
+          import fs from 'node:fs'
+          import path from 'node:path'
+
+          try {
+            process.title = 'claude'
+            fs.writeFileSync('/proc/self/comm', 'claude')
+          } catch {}
+
+          const argv = process.argv.slice(2)
+          if (argv.includes('--version') || argv.includes('-v')) {
+            process.stdout.write('2.1.354 (Claude Code)\n')
+            process.exit(0)
+          }
+
+          const homeDir = process.env.HOME || ''
+          const claudeDir = process.env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude')
+          const runDir = fs.realpathSync(path.dirname(process.argv[1]) + '/..')
+          const logPath = process.env.CHECK_CLAUDE_LOG || path.join(runDir, 'claude-events.jsonl')
+
+          function readStartupAccount() {
+            try {
+              const stateFile = path.join(claudeDir, '.claude.json')
+              const credFile = path.join(claudeDir, '.credentials.json')
+              let email = null
+              let tok = null
+              if (fs.existsSync(stateFile)) {
+                const s = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+                email = s?.oauthAccount?.emailAddress || null
+              }
+              if (fs.existsSync(credFile)) {
+                const c = JSON.parse(fs.readFileSync(credFile, 'utf8'))
+                tok = c?.claudeAiOauth?.accessToken || null
+              }
+              let account = 'unknown'
+              if (String(email || '').startsWith('claude-a@') || claudeDir.includes('claude-acct-a')) account = 'A'
+              else if (String(email || '').startsWith('claude-b@') || claudeDir.includes('claude-acct-b')) account = 'B'
+              else if (String(email || '').startsWith('claude-sys@')) account = 'System'
+              return { account, email, hasToken: Boolean(tok), configDir: claudeDir }
+            } catch {
+              return { account: 'error', email: null, hasToken: false, configDir: claudeDir }
+            }
+          }
+
+          const startup = readStartupAccount()
+
+          function logEvent(event, extra = {}) {
+            try {
+              fs.mkdirSync(path.dirname(logPath), { recursive: true })
+              fs.appendFileSync(
+                logPath,
+                `${JSON.stringify({
+                  t: Date.now(),
+                  pid: process.pid,
+                  account: startup.account,
+                  email: startup.email,
+                  configDir: path.relative(runDir, startup.configDir),
+                  paneKey: process.env.ORCA_PANE_KEY || null,
+                  event,
+                  ...extra
+                })}\n`
+              )
+            } catch {}
+          }
+
+          function opt(names) {
+            for (const n of names) {
+              const eq = argv.find((a) => a.startsWith(`${n}=`))
+              if (eq !== undefined) return eq.slice(n.length + 1)
+              const i = argv.indexOf(n)
+              if (i >= 0 && i + 1 < argv.length) return argv[i + 1]
+            }
+            return undefined
+          }
+
+          const resumedId = opt(['--resume', '-r'])
+          const conversationId = resumedId || crypto.randomUUID()
+          const cwd = process.cwd()
+          const slug = cwd.replace(/[^a-zA-Z0-9]/g, '-')
+          const projDir = path.join(claudeDir, 'projects', slug)
+          fs.mkdirSync(projDir, { recursive: true })
+          const transcriptPath = path.join(projDir, `${conversationId}.jsonl`)
+
+          function appendTranscript(role, text) {
+            try {
+              fs.appendFileSync(
+                transcriptPath,
+                `${JSON.stringify({ type: role, sessionId: conversationId, message: { role, content: text }, timestamp: new Date().toISOString() })}\n`
+              )
+            } catch {}
+          }
+
+          function invokeClaudeHook(eventName, extra = {}) {
+            const candidates = [
+              process.env.ORCA_AGENT_HOOK_ROOT && path.join(process.env.ORCA_AGENT_HOOK_ROOT, 'agent-hooks', 'claude-hook.sh'),
+              path.join(homeDir, '.orca', 'agent-hooks', 'claude-hook.sh')
+            ].filter(Boolean)
+            const hookScript = candidates.find((p) => fs.existsSync(p))
+            if (!hookScript) {
+              logEvent('hook_missing', { eventName })
+              return
+            }
+            try {
+              execFileSync('/bin/sh', [hookScript], {
+                input: JSON.stringify({
+                  hook_event_name: eventName,
+                  session_id: conversationId,
+                  transcript_path: transcriptPath,
+                  cwd,
+                  ...extra
+                }),
+                env: process.env,
+                stdio: ['pipe', 'ignore', 'ignore'],
+                timeout: 5000
+              })
+              logEvent('hook', { eventName, conversationId })
+            } catch (err) {
+              logEvent('hook_error', { eventName, error: String(err) })
+            }
+          }
+
+          let initialPrompt = null
+          for (let i = 0; i < argv.length; i++) {
+            const a = argv[i]
+            if (a.startsWith('-')) {
+              if (['--resume', '-r', '--model', '--permission-mode', '--append-system-prompt', '--settings', '--plugin-dir', '--add-dir'].includes(a)) i++
+              continue
+            }
+            initialPrompt = a
+            break
+          }
+
+          function drawPrompt() {
+            process.stdout.write(`\nClaude stand-in (Account ${startup.account}, ${conversationId})\n> `)
+          }
+
+          logEvent('start', { argv, conversationId, resumed: Boolean(resumedId) })
+          appendTranscript('system', `started account=${startup.account}`)
+          invokeClaudeHook('SessionStart', { source: resumedId ? 'resume' : 'startup' })
+          drawPrompt()
+
+          function handlePrompt(raw) {
+            const text = raw
+              .replace(/\x1b\[200~/g, '')
+              .replace(/\x1b\[201~/g, '')
+              .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+              .replace(/\r/g, '')
+              .trim()
+            if (!text) return
+            if (text === '/exit' || text === '/quit') {
+              logEvent('exit_cmd', { conversationId })
+              process.exit(0)
+            }
+            appendTranscript('user', text)
+            logEvent('prompt', { conversationId, resumed: Boolean(resumedId), text: text.slice(0, 200) })
+            invokeClaudeHook('UserPromptSubmit', { prompt: text })
+            setTimeout(() => {
+              const reply = `Claude reply on Account ${startup.account} (${conversationId})`
+              appendTranscript('assistant', reply)
+              process.stdout.write(`\n${reply}\n`)
+              invokeClaudeHook('Stop', { last_assistant_message: reply })
+              drawPrompt()
+            }, 120)
+          }
+
+          if (initialPrompt) {
+            setTimeout(() => handlePrompt(initialPrompt), 250)
+          }
+
+          let buf = ''
+          process.stdin.setEncoding('utf8')
+          process.stdin.on('data', (chunk) => {
+            buf += chunk
+            let nl
+            while ((nl = buf.search(/[\r\n]/)) >= 0) {
+              const line = buf.slice(0, nl)
+              buf = buf.slice(nl + 1)
+              if (line.trim()) handlePrompt(line)
+            }
+          })
+          process.stdin.on('end', () => {
+            logEvent('stdin_close', { conversationId })
+            process.exit(0)
+          })
+          process.stdin.resume()
+          for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+            process.on(sig, () => {
+              logEvent(sig.toLowerCase(), { conversationId })
+              process.exit(0)
+            })
+          }
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> sink-proxy.mjs <<'END'
+          #!/usr/bin/env node
+          import fs from 'node:fs'
+          import http from 'node:http'
+          import path from 'node:path'
+
+          const port = Number(process.argv[2] || 9402)
+          const logPath = process.argv[3] || '/tmp/sink.log'
+          fs.mkdirSync(path.dirname(logPath), { recursive: true })
+          const log = (line) => fs.appendFileSync(logPath, `${new Date().toISOString()} ${line}\n`)
+
+          const server = http.createServer((req, res) => {
+            log(`HTTP ${req.method} ${req.url}`)
+            res.writeHead(403, { 'content-type': 'text/plain' })
+            res.end('blocked\n')
+          })
+
+          server.on('connect', (req, socket) => {
+            log(`CONNECT ${req.url}`)
+            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+            socket.destroy()
+          })
+
+          server.listen(port, '127.0.0.1', () => {
+            log(`LISTENING 127.0.0.1:${port}`)
+          })
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> mock.py <<'END'
+          import os
+          import dbus
+          import dbus.service as ds
+          import dbus.mainloop.glib
+          from gi.repository import GLib
+
+          assert os.environ['DBUS_SESSION_BUS_ADDRESS'] == 'unix:path=' + os.environ['XDG_RUNTIME_DIR'] + '/bus'
+          dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+          bus = dbus.SessionBus()
+          name = ds.BusName('org.freedesktop.secrets', bus, do_not_queue=True)
+          root = '/org/freedesktop/secrets'
+          col = root + '/collection/login'
+          session = root + '/session/test'
+          I = 'org.freedesktop.Secret.'
+          P = 'org.freedesktop.DBus.Properties'
+          S = I + 'Service'
+          C = I + 'Collection'
+          T = I + 'Item'
+          items = {}
+          next_id = 0
+
+
+          class Obj(ds.Object):
+              def __init__(self, path, props):
+                  super().__init__(bus, path)
+                  self.props = props
+
+              @ds.method(P, in_signature='ss', out_signature='v')
+              def Get(self, interface, key):
+                  return self.props[key]
+
+              @ds.method(P, in_signature='s', out_signature='a{sv}')
+              def GetAll(self, interface):
+                  return self.props
+
+
+          class Service(Obj):
+              @ds.method(S, in_signature='sv', out_signature='vo')
+              def OpenSession(self, algorithm, input):
+                  if algorithm != 'plain':
+                      raise dbus.exceptions.DBusException(
+                          'Plain test session only',
+                          name='org.freedesktop.DBus.Error.NotSupported',
+                      )
+                  return ('', session)
+
+              @ds.method(S, in_signature='s', out_signature='o')
+              def ReadAlias(self, alias):
+                  return col
+
+              @ds.method(S, in_signature='a{ss}', out_signature='aoao')
+              def SearchItems(self, attrs):
+                  return (
+                      [p for p, o in items.items() if attrs.items() <= o.props['Attributes'].items()],
+                      [],
+                  )
+
+              @ds.method(S, in_signature='aoo', out_signature='a{o(oayays)}')
+              def GetSecrets(self, paths, sess):
+                  return {p: items[p].secret for p in paths if p in items}
+
+              @ds.method(S, in_signature='ao', out_signature='aoo')
+              def Unlock(self, paths):
+                  return (paths, '/')
+
+
+          class Collection(Obj):
+              @ds.method(C, in_signature='a{sv}(oayays)b', out_signature='oo')
+              def CreateItem(self, props, secret, replace):
+                  global next_id
+                  attrs = dict(props.get(T + '.Attributes', {}))
+                  if replace:
+                      for existing_path, existing_obj in list(items.items()):
+                          if dict(existing_obj.props['Attributes']) == attrs:
+                              existing_obj.props['Label'] = props[T + '.Label']
+                              existing_obj.props['Modified'] = dbus.UInt64(1)
+                              existing_obj.secret = secret
+                              return existing_path, '/'
+                  path = col + '/i' + str(next_id)
+                  next_id += 1
+                  items[path] = Item(
+                      path,
+                      {
+                          'Label': props[T + '.Label'],
+                          'Attributes': props[T + '.Attributes'],
+                          'Locked': False,
+                          'Created': dbus.UInt64(1),
+                          'Modified': dbus.UInt64(1),
+                      },
+                  )
+                  items[path].secret = secret
+                  self.props['Items'].append(dbus.ObjectPath(path))
+                  return path, '/'
+
+              @ds.method(C, in_signature='a{ss}', out_signature='ao')
+              def SearchItems(self, attrs):
+                  return service.SearchItems(attrs)[0]
+
+
+          class Item(Obj):
+              @ds.method(T, in_signature='o', out_signature='(oayays)')
+              def GetSecret(self, sess):
+                  return self.secret
+
+              @ds.method(T, in_signature='', out_signature='o')
+              def Delete(self):
+                  path = self._object_path
+                  items.pop(path, None)
+                  if dbus.ObjectPath(path) in col_props['Items']:
+                      col_props['Items'].remove(dbus.ObjectPath(path))
+                  return '/'
+
+
+          class Session(Obj):
+              @ds.method(I + 'Session', in_signature='', out_signature='')
+              def Close(self):
+                  pass
+
+
+          service = Service(root, {'Collections': dbus.Array([dbus.ObjectPath(col)], signature='o')})
+          col_props = {
+              'Label': 'Test',
+              'Locked': False,
+              'Items': dbus.Array([], signature='o'),
+              'Created': dbus.UInt64(1),
+              'Modified': dbus.UInt64(1),
+          }
+          objects = [
+              Collection(col, col_props),
+              Collection(root + '/aliases/default', col_props),
+              Session(session, {}),
+          ]
+          GLib.MainLoop().run()
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> bus.conf <<'END'
+          <busconfig><listen>unix:runtime=yes</listen><type>session</type><auth>EXTERNAL</auth><policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>
+          END
+      - name: Run checks
+        shell: bash
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          chmod +x drive.mjs standin-agy.mjs standin-codex.mjs standin-claude.mjs sink-proxy.mjs
+          sudo groupadd -f qa-net
+          QA_GID="$(getent group qa-net | cut -d: -f3)"
+          sudo iptables -I OUTPUT 1 -m owner --gid-owner "$QA_GID" ! -o lo -j REJECT
+          sudo iptables -I OUTPUT 1 -m owner --gid-owner "$QA_GID" -d 127.0.0.53 -j REJECT
+          sudo ip6tables -I OUTPUT 1 -m owner --gid-owner "$QA_GID" ! -o lo -j REJECT || sudo ip6tables -I OUTPUT 1 -m owner --gid-owner "$QA_GID" ! -o lo -j DROP
+          {
+            echo "qa-net gid=$QA_GID"
+            sudo iptables -S OUTPUT
+          } > evidence/network
+          export WORKTREE="$PWD" QA_ROOT="$(mktemp -d /tmp/t.XXXXXX)" OUT_DIR="$PWD/evidence"
+          export CDP_PORT=9400 SINK_PORT=9402
+          export ELECTRON_BIN="$PWD/pkg/opt/Orca/orca-ide"
+          export EXPECTED_HOST_SHA="$(find pkg -name 'orca-terminal-host' -type f -exec sha256sum {} + | awk '{print $1}' | head -n1)"
+          export HOME="$QA_ROOT" USERPROFILE="$QA_ROOT" ORCA_BACKGROUND_LAUNCH=1
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+          for n in $GROUP; do
+            curl --noproxy '*' -ksI --connect-timeout 4 https://1.1.1.1 >/dev/null
+            if sudo setpriv --reuid="$(id -u)" --regid="$QA_GID" --clear-groups -- curl --noproxy '*' -ksI --connect-timeout 4 https://1.1.1.1 >/dev/null 2>&1; then
+              echo "Firewall failed to block external traffic" >&2
+              exit 1
+            fi
+            echo "loopback only $n" >> evidence/network
+            sudo setpriv --reuid="$(id -u)" --regid="$QA_GID" --clear-groups -- \
+              env -i PATH="$PATH" HOME="$HOME" USERPROFILE="$HOME" SHELL=/bin/bash LANG=C.UTF-8 \
+              WORKTREE="$PWD" QA_ROOT="$QA_ROOT" OUT_DIR="$OUT_DIR" \
+              CDP_PORT="$CDP_PORT" SINK_PORT="$SINK_PORT" \
+              ELECTRON_BIN="$ELECTRON_BIN" EXPECTED_HOST_SHA="$EXPECTED_HOST_SHA" \
+              ORCA_BACKGROUND_LAUNCH=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+              node drive.mjs --cases "$n"
+            sleep 2
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-check-${{ strategy.job-index }}
+          path: |
+            evidence/version
+            evidence/checksum
+            evidence/network
+            evidence/bus.log
+            evidence/*events.jsonl
+            evidence/*sink.log
+            evidence/results-*.json
+            evidence/driver.log
+            evidence/*.png
+          retention-days: 1

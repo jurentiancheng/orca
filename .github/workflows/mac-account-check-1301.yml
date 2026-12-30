@@ -743,6 +743,15 @@ jobs:
             process.exit(0)
           }
 
+          if (argv.includes('--help') || argv.includes('-h')) {
+            process.stdout.write('Usage: codex [options] [prompt]\n  --dangerously-bypass-approvals-and-sandbox\n  --model\n  --sandbox\n  --ask-for-approval\n  --config\n  resume <session_id>\n')
+            process.exit(0)
+          }
+
+          if (argv.includes('app-server')) {
+            process.exit(0)
+          }
+
           let resumedId = null
           let initialPrompt = null
           const resumeIdx = argv.indexOf('resume')
@@ -754,6 +763,10 @@ jobs:
             // Collect trailing positional prompt if any
             for (let i = 0; i < argv.length; i++) {
               const a = argv[i]
+              if (a === '--') {
+                if (i + 1 < argv.length) initialPrompt = argv.slice(i + 1).join(' ')
+                break
+              }
               if (a === '-m' || a === '--model' || a === '-a' || a === '--ask-for-approval' || a === '-s' || a === '--sandbox' || a === '-c' || a === '--config' || a === '-C' || a === '--cd') {
                 i += 1
                 continue
@@ -970,6 +983,11 @@ jobs:
           if (argv.includes('--version') || argv.includes('-v')) {
             logEvent('version', { argv })
             process.stdout.write('2.1.354 (Claude Code)\n')
+            process.exit(0)
+          }
+
+          if (argv.includes('--help') || argv.includes('-h')) {
+            process.stdout.write('Usage: claude [options] [prompt]\n  --resume\n  --model\n  --plugin-dir\n  --settings\n  --dangerously-skip-permissions\n')
             process.exit(0)
           }
 
@@ -1456,8 +1474,8 @@ jobs:
                   codexManagedAccounts,
                   ...(opts.seedCodex
                     ? {
-                        activeCodexAccountId: 'codex-acct-a',
-                        activeCodexAccountIdsByRuntime: { host: 'codex-acct-a', wsl: {} }
+                        activeCodexManagedAccountId: 'codex-acct-a',
+                        activeCodexManagedAccountIdsByRuntime: { host: 'codex-acct-a', wsl: {} }
                       }
                     : {}),
                   claudeManagedAccounts,
@@ -1817,16 +1835,16 @@ jobs:
               clearAgyKeychain()
               for (const tag of tags) {
                 writeAgyKeychain(makeAgyCred(tag))
-                const res = await this.rpc('accounts.antigravityAddCurrent', {})
+                const res = await this.rpc('accounts.antigravityAddCurrent', { runtime: 'host' })
                 const found = (res.accounts || []).find((a) => a.email === `${tag.toLowerCase()}@example.invalid`)
                 if (!found) throw new Error(`Failed to add Antigravity account ${tag}: ${JSON.stringify(res)}`)
                 ids[tag] = found.id
                 // Select and refresh usage so Orca caches available usage on macOS.
-                await this.rpc('accounts.antigravitySelect', { accountId: found.id })
+                await this.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: found.id, runningSessions: 'keep' })
                 await this.rpc('accounts.list', { refreshProvider: 'antigravity' }).catch(() => {})
                 await sleep(200)
               }
-              await this.rpc('accounts.antigravitySelect', { accountId: ids[initialTag] })
+              await this.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids[initialTag], runningSessions: 'keep' })
               await this.rpc('accounts.list', { refreshProvider: 'antigravity' }).catch(() => {})
               await sleep(300)
               return ids
@@ -2124,7 +2142,7 @@ jobs:
 
               // --- K1b: Automatic switch after a limit elsewhere ---
               // Switch back to A (keeping panes 0..3 untouched), launch a fresh live agy pane on A, trigger quota limit -> auto switch to B!
-              await session.rpc('accounts.antigravitySelect', { accountId: ids.A, keepRunning: true })
+              await session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.A, runningSessions: 'keep' })
               await session.rpc('accounts.list', { refreshProvider: 'antigravity' }).catch(() => {})
               await sleep(400)
 
@@ -2156,7 +2174,7 @@ jobs:
                 autoContB: autoContB
                   ? { account: autoContB.account, convId: autoContB.convId, sameConv: autoContB.convId === limitPane.convId, resumed: autoContB.resumed }
                   : null,
-                selectedAfter: (await session.rpc('accounts.antigravityList', {})).selectedAccountId === ids.B
+                selectedAfter: (await session.rpc('accounts.antigravityList', { runtime: 'host' })).selectedAccountId === ids.B
               }
               const autoPass = Boolean(
                 afterAuto.p0To3RestartEvents.length === 0 &&
@@ -2227,7 +2245,7 @@ jobs:
                 const refusalsA = evts.filter((e) => e.event === 'tui/quota_refusal' && e.account === 'A')
                 const startsB = evts.filter((e) => e.event === 'tui/start' && e.account === 'B')
                 const promptsB = evts.filter((e) => e.event === 'tui/prompt' && e.account === 'B')
-                const agyList = await session.rpc('accounts.antigravityList', {})
+                const agyList = await session.rpc('accounts.antigravityList', { runtime: 'host' })
                 const kc = readAgyKeychain()
 
                 row.convId = p.convId
@@ -2311,7 +2329,7 @@ jobs:
                 const promptsB = evts.filter(
                   (e) => (e.event === 'tui/prompt' || e.event === 'acp/prompt') && e.account === 'B'
                 )
-                const agyList = await session.rpc('accounts.antigravityList', {})
+                const agyList = await session.rpc('accounts.antigravityList', { runtime: 'host' })
                 const kc = readAgyKeychain()
 
                 row.refConv = refConv
@@ -2381,11 +2399,12 @@ jobs:
               const codexShellPid = codexShellPidMatch ? Number(codexShellPidMatch[1]) : null
               const codexShellFgBefore = await session.confirmFg(codexShell.ptyId)
 
-              // Focus codexLive's tab before switching so its CodexRestartChip dialog is visible!
-              const firstTab = session.page.locator('[role="tab"]:visible, [data-terminal-tab-id]:visible').first()
-              if (await firstTab.isVisible().catch(() => false)) {
-                await firstTab.click({ force: true }).catch(() => {})
-                await sleep(300)
+              // Focus codexLive's tab using Orca's exact [data-tab-id] selector so its CodexRestartChip dialog is visible!
+              const liveTabId = codexLive.paneKey.split(':')[0]
+              const liveTabEl = session.page.locator(`[data-tab-id="${liveTabId}"]`).first()
+              if (await liveTabEl.isVisible().catch(() => false)) {
+                await liveTabEl.click({ force: true })
+                await sleep(400)
               }
 
               // Switch Codex account A -> B via UI!
@@ -2394,7 +2413,7 @@ jobs:
 
               // Click Restart on Codex restart dialog (focused on codexLive!)
               const codexRestartBtn = session.page
-                .locator('[role="dialog"]:has-text("Codex account switched") button:has-text("Restart"), button:has-text("Restart"):visible')
+                .locator('[role="dialog"]:visible button:has-text("Restart"):visible, button:has-text("Restart"):visible')
                 .first()
               await codexRestartBtn.waitFor({ state: 'visible', timeout: 15_000 })
               await codexRestartBtn.click({ force: true })
@@ -2609,7 +2628,7 @@ jobs:
                 // Reset all 3 terminals cleanly onto C first (wait until all 3 settle on C)
                 if (r > 0) {
                   const preResetIdx = session.readAgyEvents().length
-                  await session.rpc('accounts.antigravitySelect', { accountId: ids.C })
+                  await session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.C, runningSessions: 'restart' })
                   const rDead = Date.now() + 25_000
                   while (Date.now() < rDead) {
                     const evts = session.readAgyEvents(preResetIdx)
@@ -2623,31 +2642,31 @@ jobs:
                 const roundStartIdx = session.readAgyEvents().length
                 const t0 = Date.now()
                 let switchATime = null
-                let switchBTime = null
           END_OF_FILE
       - name: Prepare drive.mjs
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+                let switchBTime = null
                 let pA = null
                 let pB = null
 
                 if (mode === 'at-once-0ms') {
                   switchATime = Date.now() - t0
-                  pA = session.rpc('accounts.antigravitySelect', { accountId: ids.A })
+                  pA = session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.A, runningSessions: 'restart' })
                   switchBTime = Date.now() - t0
-                  pB = session.rpc('accounts.antigravitySelect', { accountId: ids.B })
+                  pB = session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.B, runningSessions: 'restart' })
                   await Promise.allSettled([pA, pB])
                 } else if (mode === 'at-once-25ms') {
                   switchATime = Date.now() - t0
-                  pA = session.rpc('accounts.antigravitySelect', { accountId: ids.A })
+                  pA = session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.A, runningSessions: 'restart' })
                   await sleep(25)
                   switchBTime = Date.now() - t0
-                  pB = session.rpc('accounts.antigravitySelect', { accountId: ids.B })
+                  pB = session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.B, runningSessions: 'restart' })
                   await Promise.allSettled([pA, pB])
                 } else if (mode === 'mid-restart-sigterm') {
                   switchATime = Date.now() - t0
-                  await session.rpc('accounts.antigravitySelect', { accountId: ids.A })
+                  await session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.A, runningSessions: 'restart' })
                   // Wait for first SIGTERM or start on A (up to 4s)
                   await session.waitForAgyEvent(
                     roundStartIdx,
@@ -2655,23 +2674,23 @@ jobs:
                     4000
                   )
                   switchBTime = Date.now() - t0
-                  await session.rpc('accounts.antigravitySelect', { accountId: ids.B })
+                  await session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.B, runningSessions: 'restart' })
                 } else if (mode === 'mid-restart-300ms') {
                   switchATime = Date.now() - t0
-                  await session.rpc('accounts.antigravitySelect', { accountId: ids.A })
+                  await session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.A, runningSessions: 'restart' })
                   await sleep(300)
                   switchBTime = Date.now() - t0
-                  await session.rpc('accounts.antigravitySelect', { accountId: ids.B })
+                  await session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.B, runningSessions: 'restart' })
                 } else {
                   switchATime = Date.now() - t0
-                  await session.rpc('accounts.antigravitySelect', { accountId: ids.A })
+                  await session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.A, runningSessions: 'restart' })
                   await session.waitForAgyEvent(
                     roundStartIdx,
                     (e) => e.event === 'tui/start' && e.account === 'A' && terms.some((t) => t.paneKey === e.paneKey),
                     6000
                   )
                   switchBTime = Date.now() - t0
-                  await session.rpc('accounts.antigravitySelect', { accountId: ids.B })
+                  await session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.B, runningSessions: 'restart' })
                 }
 
                 // Wait up to 20s for restarts to settle
@@ -2719,7 +2738,7 @@ jobs:
                   })
                 }
                 const roundPass = termResults.every((tr) => tr.endedOnB && tr.sameConv)
-                const agyList = await session.rpc('accounts.antigravityList', {})
+                const agyList = await session.rpc('accounts.antigravityList', { runtime: 'host' })
                 out.rounds.push({
                   round: r + 1,
                   mode,
@@ -2776,20 +2795,20 @@ jobs:
 
               // --- K5 Part 1: 10 rounds of concurrent rename(C) + select(B) ---
               for (let i = 0; i < 10; i++) {
-                await session.rpc('accounts.antigravitySelect', { accountId: ids.A })
+                await session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.A, runningSessions: 'keep' })
                 const targetName = `Third ${i}`
                 const calls =
                   i % 2 === 0
                     ? [
-                        session.rpc('accounts.antigravityRename', { accountId: ids.C, displayName: targetName }),
-                        session.rpc('accounts.antigravitySelect', { accountId: ids.B })
+                        session.rpc('accounts.antigravityRename', { target: { runtime: 'host' }, accountId: ids.C, displayName: targetName }),
+                        session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.B, runningSessions: 'keep' })
                       ]
                     : [
-                        session.rpc('accounts.antigravitySelect', { accountId: ids.B }),
-                        session.rpc('accounts.antigravityRename', { accountId: ids.C, displayName: targetName })
+                        session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.B, runningSessions: 'keep' }),
+                        session.rpc('accounts.antigravityRename', { target: { runtime: 'host' }, accountId: ids.C, displayName: targetName })
                       ]
                 const settled = await Promise.allSettled(calls)
-                const list = await session.rpc('accounts.antigravityList', {})
+                const list = await session.rpc('accounts.antigravityList', { runtime: 'host' })
                 const acctC = (list.accounts || []).find((a) => a.id === ids.C)
                 const kc = readAgyKeychain()
                 outK5.renames.push({
@@ -2810,13 +2829,13 @@ jobs:
               }
 
               // --- K5 Part 2: Add D during a switch to B ---
-              await session.rpc('accounts.antigravitySelect', { accountId: ids.A })
+              await session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.A, runningSessions: 'keep' })
               writeAgyKeychain(makeAgyCred('D'))
               const addSettled = await Promise.allSettled([
-                session.rpc('accounts.antigravityAddCurrent', {}),
-                session.rpc('accounts.antigravitySelect', { accountId: ids.B })
+                session.rpc('accounts.antigravityAddCurrent', { runtime: 'host' }),
+                session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.B, runningSessions: 'keep' })
               ])
-              const listAfterAdd = await session.rpc('accounts.antigravityList', {})
+              const listAfterAdd = await session.rpc('accounts.antigravityList', { runtime: 'host' })
               const acctD = (listAfterAdd.accounts || []).find((a) => a.email === 'd@example.invalid')
               const acctCAfterAdd = (listAfterAdd.accounts || []).find((a) => a.id === ids.C)
               outK5.addD = {
@@ -2838,14 +2857,14 @@ jobs:
               }
 
               // --- K5 Part 3: Remove D during a switch to B ---
-              await session.rpc('accounts.antigravitySelect', { accountId: ids.A })
+              await session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.A, runningSessions: 'keep' })
               const rmSettled = acctD
                 ? await Promise.allSettled([
-                    session.rpc('accounts.antigravitySelect', { accountId: ids.B }),
-                    session.rpc('accounts.antigravityRemove', { accountId: acctD.id })
+                    session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.B, runningSessions: 'keep' }),
+                    session.rpc('accounts.antigravityRemove', { target: { runtime: 'host' }, accountId: acctD.id })
                   ])
                 : []
-              const listAfterRm = await session.rpc('accounts.antigravityList', {})
+              const listAfterRm = await session.rpc('accounts.antigravityList', { runtime: 'host' })
               const acctCAfterRm = (listAfterRm.accounts || []).find((a) => a.id === ids.C)
               const dStillPresent = (listAfterRm.accounts || []).some((a) => a.email === 'd@example.invalid')
               outK5.removeD = {
@@ -2868,7 +2887,7 @@ jobs:
 
               // --- K5 Part 4: Verify all logins (A, B, C) still work (plus stand-in renewal survival!) ---
               for (const tag of ['A', 'C', 'B']) {
-                await session.rpc('accounts.antigravitySelect', { accountId: ids[tag] })
+                await session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids[tag], runningSessions: 'keep' })
                 const kc = readAgyKeychain()
                 // Run real stand-in agy usage check via Orca refresh (and verify exit 0 on expected tag)
                 const preIdx = session.readAgyEvents().length
@@ -2898,7 +2917,7 @@ jobs:
               // Switch Codex & Claude to B as well so all 3 providers are on non-default B!
               await session.rpc('accounts.selectCodex', { accountId: 'codex-acct-b' })
               await session.rpc('accounts.selectClaude', { accountId: 'claude-acct-b' })
-              await session.rpc('accounts.antigravitySelect', { accountId: ids.B })
+              await session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.B, runningSessions: 'keep' })
               await sleep(600)
 
               const agyTerm = await session.launchTerminalAgent('antigravity', 'SEED_K7_AGY')
@@ -2928,33 +2947,34 @@ jobs:
               const preBoot2ClaudeIdx = session.readClaudeEvents().length
 
               await session.launch('k7-boot2')
-              await sleep(2500)
           END_OF_FILE
       - name: Prepare drive.mjs
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+              await sleep(2500)
 
               const hostAfter = session.verifyPackagedTerminalHost()
-              const agyListAfter = await session.rpc('accounts.antigravityList', {})
+              const agyListAfter = await session.rpc('accounts.antigravityList', { runtime: 'host' })
               const allAccountsAfter = await session.rpc('accounts.list', {})
               const acctCAfter = (agyListAfter.accounts || []).find((a) => a.id === ids.C)
               const kcAfter = readAgyKeychain()
 
-              // Click each restored terminal tab so any sleeping/lazy tab wakes and resumes on its account!
-              const tabBtns = await session.page
-                .locator('[role="tab"]:visible, [data-terminal-tab-id]:visible, [data-testid*="terminal-tab"]:visible')
-                .all()
-                .catch(() => [])
-              log(`[K7] Found ${tabBtns.length} visible tabs after restart`)
+              // Click each restored terminal tab using Orca's exact [data-tab-id] selector!
+              for (const t of [agyTerm, codexTerm, claudeTerm]) {
+                const tid = t.paneKey.split(':')[0]
+                await session.dismissPopups()
+                const el = session.page.locator(`[data-tab-id="${tid}"]`).first()
+                if (await el.isVisible().catch(() => false)) {
+                  await el.click({ force: true, timeout: 4000 }).catch(() => {})
+                  await sleep(1600)
+                }
+              }
+              const tabBtns = await session.page.locator('[data-tab-id]:visible').all().catch(() => [])
+              log(`[K7] Found ${tabBtns.length} visible [data-tab-id] tabs after restart`)
               for (const tb of tabBtns) {
                 await session.dismissPopups()
                 await tb.click({ force: true, timeout: 3000 }).catch(() => {})
-                await sleep(1400)
-              }
-              // Also cycle tabs with Cmd+Shift+] just in case tab buttons use a different selector
-              for (let k = 0; k < 4; k++) {
-                await session.page.keyboard.press('Meta+Shift+]').catch(() => {})
                 await sleep(1200)
               }
               await sleep(2500)
@@ -2968,7 +2988,7 @@ jobs:
               // Verify all 3 Antigravity logins (A, B, C) STILL work after restart!
               const postRestartLogins = []
               for (const tag of ['A', 'C', 'B']) {
-                await session.rpc('accounts.antigravitySelect', { accountId: ids[tag], keepRunning: true })
+                await session.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids[tag], runningSessions: 'keep' })
                 const preU = session.readAgyEvents().length
                 await session.rpc('accounts.list', { refreshProvider: 'antigravity' }).catch(() => {})
                 const u = await session.waitForAgyEvent(preU, (e) => e.event === 'usage' && e.account === tag, 10_000)

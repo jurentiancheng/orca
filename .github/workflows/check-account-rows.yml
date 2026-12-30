@@ -1,0 +1,55 @@
+name: Account list desktop check
+on:
+  push:
+    branches: [check-account-rows-3f82]
+permissions:
+  contents: read
+jobs:
+  check:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: Linux, os: ubuntu-24.04 }
+          - { label: Windows, os: windows-2022 }
+          - { label: Mac, os: macos-15 }
+          - { label: Linux before the change, os: ubuntu-24.04, before: b0c8a45b577 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      ORCA_TELEMETRY_DISABLED: '1'
+      ORCA_BUILD_OUTPUT_CACHE: '0'
+      NODE_OPTIONS: --max-old-space-size=6144
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: ${{ matrix.before && 400 || 2 }}
+          persist-credentials: false
+      - if: matrix.before
+        run: git checkout ${{ matrix.before }} -- src/renderer/src/components/status-bar
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: electron
+          cache-pnpm-store: 'false'
+          persist-native-cache: 'false'
+      - name: Build the desktop
+        shell: bash
+        run: pnpm run build:electron-vite --mode e2e > "$RUNNER_TEMP/build.log" 2>&1 || (tail -40 "$RUNNER_TEMP/build.log"; exit 1)
+      - name: Check the lists
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/check"
+          out=$(node -p 'require("fs").realpathSync.native(process.argv[1])' "$RUNNER_TEMP/check")
+          run="node config/scripts/check-account-rows/run.mjs"
+          if [ "$RUNNER_OS" = Linux ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; dbus-run-session -- xvfb-run -a -s '-screen 0 1500x1000x24' $run "$out"; else $run "$out"; fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: account-lists ${{ matrix.label }}
+          path: |
+            ${{ runner.temp }}/check/shots
+            ${{ runner.temp }}/check/*.txt
+            ${{ runner.temp }}/check/*.log
+          retention-days: 1

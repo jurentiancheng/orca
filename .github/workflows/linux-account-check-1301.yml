@@ -19,7 +19,7 @@ jobs:
           set -euo pipefail
           mkdir -p evidence
           timeout 120 sudo apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=2 update
-          timeout 300 sudo apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=2 install -y xvfb dbus sqlite3 vim python3-dbus python3-gi
+          timeout 300 sudo apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=2 install -y xvfb dbus sqlite3 vim python3-dbus python3-gi libsecret-1-0 libsecret-tools
           v=1.4.328-hourly.202612301301
           curl -fsSL --retry 2 "https://github.com/stablyai/orca-hourly/releases/download/v$v/orca-ide_${v}_amd64.deb" -o app.deb
           echo "b54d49f5da5a44b11e55aad68005dc57addc1c939e92c65839de662f550c2b6c  app.deb" | sha256sum -c -
@@ -509,10 +509,26 @@ jobs:
                   : ''
                 throw new Error(`busctl verification failed: out=${busOut} mockLog=${mockErr}`)
               }
+              // Verify libsecret + secret-tool round-trip on the private bus (in-memory mock).
+              const stStore = spawnSync('secret-tool', ['store', '--label=check', 'check_probe', 'k1'], {
+                env: busEnv,
+                input: 'ok-secret',
+                encoding: 'utf8',
+                timeout: 5000
+              })
+              const stLookup = spawnSync('secret-tool', ['lookup', 'check_probe', 'k1'], {
+                env: busEnv,
+                encoding: 'utf8',
+                timeout: 5000
+              })
+              if (stStore.status !== 0 || stLookup.status !== 0 || stLookup.stdout.trim() !== 'ok-secret') {
+                throw new Error(`secret-tool probe failed: store=${stStore.status}:${stStore.stderr} lookup=${stLookup.status}:${stLookup.stdout}:${stLookup.stderr}`)
+              }
               this.busProof = {
                 address: path.relative(this.runDir, busSock),
                 dbusPid: this.dbusProc.pid,
                 secretsPid: this.mockProc.pid,
+                secretToolRoundTrip: true,
                 lines: busOut.split('\n').filter(Boolean)
               }
               fs.appendFileSync(
@@ -625,6 +641,11 @@ jobs:
                   if (roots.has(cur.pid)) {
                     mine.push(r)
                     break
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END'
                   }
                   cur = byPid.get(cur.ppid)
                 }
@@ -641,11 +662,6 @@ jobs:
                   try {
                     exe = fs.readlinkSync(`/proc/${p.pid}/exe`)
                     sha = execFileSync('sha256sum', [`/proc/${p.pid}/exe`], { encoding: 'utf8' }).split(' ')[0]
-          END
-      - name: Prepare fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END'
                   } catch {}
                   return { pid: p.pid, exe: exe ? path.basename(exe) : null, sha, matchesExpected: !EXPECTED_HOST_SHA || sha === EXPECTED_HOST_SHA }
                 })
@@ -724,7 +740,6 @@ jobs:
                   '--disable-gpu',
                   '--disable-dev-shm-usage',
                   '--password-store=gnome-libsecret',
-                  '--use-mock-keychain',
                   '--disable-background-networking',
                   '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
                   `--proxy-server=http://127.0.0.1:${SINK_PORT}`,
@@ -798,7 +813,9 @@ jobs:
                 [this.agyLogPath, 'agy-events.jsonl'],
                 [this.codexLogPath, 'codex-events.jsonl'],
                 [this.claudeLogPath, 'claude-events.jsonl'],
-                [this.sinkLogPath, 'sink.log']
+                [this.sinkLogPath, 'sink.log'],
+                [path.join(this.runDir, 'app-boot1.log'), 'app-boot1.log'],
+                [path.join(this.runDir, 'mock-secrets.log'), 'mock-secrets.log']
               ]) {
                 if (fs.existsSync(src)) fs.copyFileSync(src, path.join(OUT_DIR, `${this.name}-${suffix}`))
               }
@@ -929,6 +946,11 @@ jobs:
             }
 
             async getScreenText(ptyId) {
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END'
               return await this.page.evaluate(async (id) => {
                 try {
                   const s = await window.api.pty.getMainBufferSnapshot(id)
@@ -946,11 +968,6 @@ jobs:
                   return ''
                 }
               }, ptyId)
-          END
-      - name: Prepare fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END'
             }
 
             async waitScreen(ptyId, regex, timeoutMs = 20_000) {
@@ -1234,6 +1251,11 @@ jobs:
                     C: { models: ALL_MODELS, currentModelId: MODEL_GEM.modelId, gemini5hRemaining: 0.9, geminiWeeklyRemaining: 0.9 }
                   }
                 })
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END'
                 await env.launch('boot1')
                 await env.addRepo()
                 const ids = await env.seedAntigravityAccounts('a')
@@ -1251,11 +1273,6 @@ jobs:
 
                 // Transform first 4 into quit/suspended shells & unsaved vim editors
                 await env.ptyWrite(panes['quit-shell'].ptyId, '/exit\r')
-          END
-      - name: Prepare fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END'
                 await env.waitScreen(panes['quit-shell'].ptyId, /\$\s*$/, 10_000)
                 await env.ptyWrite(panes['quit-shell'].ptyId, 'echo HALF_AUTO_QUIT')
 
@@ -1539,6 +1556,11 @@ jobs:
                 const dlg = env.page.locator('[role="dialog"]:visible').filter({ hasText: /Codex account switched/i }).first()
                 await dlg.waitFor({ state: 'visible', timeout: 15_000 })
                 const restartAllBtn = dlg.locator('button:visible').filter({ hasText: /Restart all|^Restart$/i }).first()
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END'
                 await restartAllBtn.click({ force: true })
                 await sleep(600)
                 const confirmDlg = env.page.locator('[role="dialog"]:visible').filter({ hasText: /Restart \d+ Codex session/i }).first()
@@ -1555,11 +1577,7 @@ jobs:
                   'codex live resumed on B'
                 )
                 await sleep(2500)
-          END
-      - name: Prepare fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END'
+
                 const ptysAfter = await env.ptys()
                 const newLivePty = ptysAfter.find((p) => p.paneKey === live.paneKey)
                 let promptB = null
@@ -1843,6 +1861,11 @@ jobs:
               for (let n = 1; n <= 10; n++) {
                 execFileSync(path.join(env.binDir, 'agy'), ['refresh-token', String(10 + n)], { env: env.envForLaunch, stdio: 'ignore' })
                 const wantedName = `Account C revised ${n}`
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END'
                 await Promise.all([
                   env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b, runningSessions: 'keep' }),
                   env.rpc('accounts.antigravityRename', { target: { runtime: 'host' }, accountId: ids.c, displayName: wantedName })
@@ -1859,11 +1882,7 @@ jobs:
                 })
                 await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.a, runningSessions: 'keep' })
               }
-          END
-      - name: Prepare fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END'
+
               // Refresh A generation 51, switch to B and back to A -> renewal preserved
               execFileSync(path.join(env.binDir, 'agy'), ['refresh-token', '51'], { env: env.envForLaunch, stdio: 'ignore' })
               await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b, runningSessions: 'keep' })
@@ -2147,6 +2166,11 @@ jobs:
               const reqPromise = isManual
                 ? env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.b, runningSessions: 'keep' })
                 : isChat
+          END
+      - name: Prepare fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END'
                   ? launchChat('Check new conversation on B')
                   : env.rpc('agent.send', { id: session, text: 'TRIGGER_A check status' }, true)
               const wrapped = reqPromise.then(
@@ -2164,11 +2188,6 @@ jobs:
               let earlySelection = false
               if (!isStall) {
                 await sleep(Math.max(0, renewal.t + 2600 - Date.now()))
-          END
-      - name: Prepare fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END'
                 if (isManual && done) earlySelection = true
                 fs.writeFileSync(path.join(env.runDir, 'release'), '1')
               }
@@ -3611,6 +3630,8 @@ jobs:
             evidence/bus.log
             evidence/*events.jsonl
             evidence/*sink.log
+            evidence/*app-boot1.log
+            evidence/*mock-secrets.log
             evidence/results-*.json
             evidence/driver.log
             evidence/*.png

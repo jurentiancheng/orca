@@ -1069,7 +1069,7 @@ jobs:
             logEvent('codex/hook', { eventName, hooksFile: hooksFile || null, results })
           }
 
-          logEvent('codex/start', { args, cwd: process.cwd(), rolloutPath })
+          logEvent('codex/start', { args, cwd: process.cwd(), rolloutPath, terminalHandle: process.env.ORCA_TERMINAL_HANDLE || null })
           appendRollout('session_meta', `started on ${account}`)
           runCodexHook('SessionStart')
           runCodexHook('Stop')
@@ -1970,8 +1970,12 @@ jobs:
                 .filter((p) => /^orca-terminal-host(\.exe)?$/i.test(p.name))
                 .map((p) => ({ pid: p.pid, ppid: p.ppid, exe: p.exe, sha256: sha256File(p.exe) }))
               const pkgDir = path.dirname(ORCA_BIN).toLowerCase()
+              const relocatedDir = path.join(this.homeDir, 'AppData', 'Local', 'Orca', 'daemon-host-profiles').toLowerCase()
               const valid = hosts.filter(
-                (h) => h.exe && h.exe.toLowerCase().startsWith(pkgDir) && h.sha256 === EXPECTED_HOST_SHA
+                (h) =>
+                  h.exe &&
+                  (h.exe.toLowerCase().startsWith(pkgDir) || h.exe.toLowerCase().startsWith(relocatedDir)) &&
+                  h.sha256 === EXPECTED_HOST_SHA
               )
               if (valid.length === 0) {
                 throw new Error(`Packaged orca-terminal-host.exe not proven live: expected=${EXPECTED_HOST_SHA} hosts=${JSON.stringify(hosts)}`)
@@ -2031,14 +2035,14 @@ jobs:
                 if (!page) await sleep(300)
               }
               if (!page) throw new Error('Renderer page not ready')
-              this.page = page
-              await this.page.setViewportSize({ width: 1320, height: 840 })
-              this.cdp = await this.page.context().newCDPSession(this.page)
           END_FIXTURE
       - name: Prepare desktop fixture
         shell: bash
         run: |
           cat >> drive.mjs <<'END_FIXTURE'
+              this.page = page
+              await this.page.setViewportSize({ width: 1320, height: 840 })
+              this.cdp = await this.page.context().newCDPSession(this.page)
               await sleep(1800)
               await this.dismissPopups()
               await this.installToastRecorder()
@@ -2406,13 +2410,13 @@ jobs:
               const manualToasts = await env.getToasts()
 
               // Prove editor still receives live keystrokes and shell still holds unsaved text
-              const editorAliveAfterManual = isPidAlive(editorPid)
-              await env.writePty(tEditor.ptyId, 'Z', false)
           END_FIXTURE
       - name: Prepare desktop fixture
         shell: bash
         run: |
           cat >> drive.mjs <<'END_FIXTURE'
+              const editorAliveAfterManual = isPidAlive(editorPid)
+              await env.writePty(tEditor.ptyId, 'Z', false)
               await sleep(500)
               const keysAfterManual = fs.readFileSync(path.join(env.editorDir, 'k1_draft.keys'), 'utf8')
               const shellScreenAfterManual = await env.getScreenText(tShell.ptyId)
@@ -2562,8 +2566,12 @@ jobs:
               } else {
                 // Orchestration terminal worker via orchestration.runCreate + orchestration.workerStart
                 const coord = await env.launchTerminalAgent('codex')
-                await sleep(800)
-                const coordHandle = coord.terminalId
+                const evCoord = await env.waitLogEvent(
+                  env.codexLogPath,
+                  (e) => e.event === 'codex/start' && e.paneKey === coord.paneKey && Boolean(e.terminalHandle),
+                  20_000
+                )
+                const coordHandle = evCoord.hit?.terminalHandle || coord.terminalId
                 const runRes = await env.rpc('orchestration.runCreate', {
                   objective: `Worker limit check round ${round}`,
                   from: coordHandle
@@ -2744,17 +2752,17 @@ jobs:
               result.codex = {
                 pass: codexPass,
                 origSessionId: evCLiveA.hit.sessionId,
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
                 resumedSessionId: evCLiveB.hit?.sessionId || null,
                 resumed: Boolean(evCLiveB.hit?.resumed),
                 newAccount: evCLiveB.hit?.account || null,
                 bravoReply: codexBravoReply,
                 shellSamePty: cShellPtyAfter?.id === cShell.ptyId,
                 shellTextKept: cShellScreen.includes('CODEX_SHELL_SAFE')
-          END_FIXTURE
-      - name: Prepare desktop fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END_FIXTURE'
               }
 
               // --- K3b: Claude ---
@@ -3073,6 +3081,11 @@ jobs:
                   selected: idToSub[s.selectedAccountId] || s.selectedAccountId,
                   active: idToSub[s.activeAccountId] || s.activeAccountId,
                   names: Object.fromEntries((s.accounts || []).map((x) => [x.subject, x.displayName || null])),
+          END_FIXTURE
+      - name: Prepare desktop fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
                   signedOut: Boolean(s.chatAgySignedOut),
                   cred: readCredMan()
                 }
@@ -3080,11 +3093,6 @@ jobs:
 
               const verifyLoginWorks = async (sub) => {
                 await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids[sub], runningSessions: 'keep' })
-          END_FIXTURE
-      - name: Prepare desktop fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END_FIXTURE'
                 await sleep(250)
                 const r = spawnSync(path.join(BIN_DIR, 'agy.exe'), ['usage', '--output-format', 'json'], {
                   env: env.launchEnv,

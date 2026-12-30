@@ -109,7 +109,7 @@ jobs:
           function makeAgyToken(tag, sub, gen = 1) {
             const email = `${tag}@example.invalid`
             const idToken = `${b64u({ alg: 'RS256', typ: 'JWT' })}.${b64u({
-              iss: 'https://accounts.example.invalid',
+              iss: 'https://accounts.google.com',
               sub,
               email,
               email_verified: true,
@@ -2997,6 +2997,9 @@ jobs:
             process.stdout.write('codex-cli 0.177.3\n')
             process.exit(0)
           }
+          if (argv.includes('app-server')) {
+            process.exit(0)
+          }
 
           const homeDir = process.env.HOME || ''
           const codexHome = process.env.CODEX_HOME || path.join(homeDir, '.codex')
@@ -3578,7 +3581,7 @@ jobs:
           export WORKTREE="$PWD" QA_ROOT="$(mktemp -d /tmp/t.XXXXXX)" OUT_DIR="$PWD/evidence"
           export CDP_PORT=9400 SINK_PORT=9402
           export ELECTRON_BIN="$PWD/pkg/opt/Orca/orca-ide"
-          export EXPECTED_HOST_SHA="$(find pkg -name 'orca-terminal-host' -type f -exec sha256sum {} + | awk '{print $1}' | head -n1)"
+          export EXPECTED_HOST_SHA="$(sha256sum pkg/opt/Orca/resources/bin/orca-terminal-host | awk '{print $1}')"
           export HOME="$QA_ROOT" USERPROFILE="$QA_ROOT" ORCA_BACKGROUND_LAUNCH=1
           export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
           for n in $GROUP; do

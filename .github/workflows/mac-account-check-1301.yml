@@ -1398,8 +1398,13 @@ jobs:
                 ]
                 for (let i = 0; i < defs.length; i++) {
                   const d = defs[i]
-                  const managedAuthPath = path.join(this.userData, 'claude-accounts', d.id)
+                  const profileRoot = path.join(this.userData, 'claude-profiles', d.id)
+                  const managedAuthPath = path.join(profileRoot, 'home')
                   fs.mkdirSync(managedAuthPath, { recursive: true })
+                  fs.writeFileSync(
+                    path.join(profileRoot, 'profile.json'),
+                    JSON.stringify({ version: 1, accountId: d.id, runtime: 'host' })
+                  )
                   fs.writeFileSync(
                     path.join(managedAuthPath, '.claude.json'),
                     JSON.stringify({
@@ -1417,16 +1422,16 @@ jobs:
                       refreshToken: `refresh-${d.id}`,
                       expiresAt: now + 30 * 86400 * 1000
                     }
-                  })
-                  fs.writeFileSync(path.join(managedAuthPath, '.credentials.json'), creds, { mode: 0o600 })
-                  writeClaudeKeychain(managedAuthPath, creds)
-                  this.claudeServices.push(claudeKeychainService(managedAuthPath))
-                  claudeManagedAccounts.push({
           END_OF_FILE
       - name: Prepare drive.mjs
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+                  })
+                  fs.writeFileSync(path.join(managedAuthPath, '.credentials.json'), creds, { mode: 0o600 })
+                  writeClaudeKeychain(managedAuthPath, creds)
+                  this.claudeServices.push(claudeKeychainService(managedAuthPath))
+                  claudeManagedAccounts.push({
                     id: d.id,
                     email: d.email,
                     managedAuthPath,
@@ -1722,16 +1727,16 @@ jobs:
                   }
                   return count
                 }).catch(() => 0)
-                const dialogs = await this.page.locator('[role="dialog"]:visible').all().catch(() => [])
-                for (const dlg of dialogs) {
-                  const txt = (await dlg.innerText().catch(() => '')) || ''
-                  if (/account switched|Restart \d+|Restart session/i.test(txt)) continue
-                  const closeBtn = dlg.locator('button:has-text("Close"), button[aria-label*="Close" i], button:has-text("Not now")').last()
           END_OF_FILE
       - name: Prepare drive.mjs
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+                const dialogs = await this.page.locator('[role="dialog"]:visible').all().catch(() => [])
+                for (const dlg of dialogs) {
+                  const txt = (await dlg.innerText().catch(() => '')) || ''
+                  if (/account switched|Restart \d+|Restart session/i.test(txt)) continue
+                  const closeBtn = dlg.locator('button:has-text("Close"), button[aria-label*="Close" i], button:has-text("Not now")').last()
                   if (await closeBtn.isVisible().catch(() => false)) {
                     await closeBtn.click({ force: true, timeout: 1000 }).catch(() => {})
                     await sleep(200)
@@ -2027,16 +2032,16 @@ jobs:
               }
               const hostProof = session.verifyPackagedTerminalHost()
               await session.clearToasts()
-
-              // Switch by hand A -> B via UI (all 5 panes are busy -> held -> toast "Restart now" appears!)
-              await session.switchAccountUI('Antigravity', 'b@example.invalid')
-              const restartBtn = session.page.locator('[data-sonner-toast] button:has-text("Restart now"), [role="dialog"] button:has-text("Restart")').first()
-              await restartBtn.waitFor({ state: 'visible', timeout: 15_000 })
           END_OF_FILE
       - name: Prepare drive.mjs
         shell: bash
         run: |
           cat >> scripts/drive.mjs <<'END_OF_FILE'
+
+              // Switch by hand A -> B via UI (all 5 panes are busy -> held -> toast "Restart 5" appears!)
+              await session.switchAccountUI('Antigravity', 'b@example.invalid')
+              const restartBtn = session.page.locator('[data-sonner-toast] button:has-text("Restart"), [role="dialog"] button:has-text("Restart")').first()
+              await restartBtn.waitFor({ state: 'visible', timeout: 15_000 })
               log('[K1a] Restart button visible; now mutating panes 0..3 before clicking Restart')
 
               // Now mutate panes 0..3 in parallel BEFORE clicking Restart (fast so the toast stays open)!
@@ -2290,7 +2295,8 @@ jobs:
 
                 // Create coordinator terminal & run so orchestration.workerStart has a real caller.
                 const coordTerm = await session.rpc('terminal.create', { worktree: `path:${session.repoDir}` })
-                const coordHandle = coordTerm.handle || coordTerm.terminalHandle || coordTerm.id
+                const coordHandle = coordTerm.terminal?.handle || coordTerm.handle || coordTerm.terminalHandle || coordTerm.id
+                if (!coordHandle) throw new Error(`No terminal handle in terminal.create response: ${JSON.stringify(coordTerm)}`)
                 const runRes = await session.rpc('orchestration.runCreate', {
                   objective: `Worker limit check ${trial}`,
                   from: coordHandle
@@ -2331,17 +2337,17 @@ jobs:
                 )
                 const agyList = await session.rpc('accounts.antigravityList', { runtime: 'host' })
                 const kc = readAgyKeychain()
+          END_OF_FILE
+      - name: Prepare drive.mjs
+        shell: bash
+        run: |
+          cat >> scripts/drive.mjs <<'END_OF_FILE'
 
                 row.refConv = refConv
                 row.contConv = contConv
                 row.refusalsA = refusalsA.length
                 row.promptsB = promptsB.length
                 row.sameConv = Boolean(refConv && contConv && refConv === contConv)
-          END_OF_FILE
-      - name: Prepare drive.mjs
-        shell: bash
-        run: |
-          cat >> scripts/drive.mjs <<'END_OF_FILE'
                 row.selectedB = agyList.selectedAccountId === ids.B
                 row.keychainTag = kc?.tag || null
                 row.pass = Boolean(
@@ -2502,7 +2508,7 @@ jobs:
               const beforeClaudeSwitchIdx = session.readClaudeEvents().length
               await session.switchAccountUI('Claude', 'claude-b@example.invalid')
               const claudeRestartBtn = session.page
-                .locator('[data-sonner-toast] button:has-text("Restart now"), [role="dialog"] button:has-text("Restart")')
+                .locator('[data-sonner-toast] button:has-text("Restart"), [role="dialog"] button:has-text("Restart")')
                 .first()
               await claudeRestartBtn.waitFor({ state: 'visible', timeout: 15_000 })
 
@@ -2636,17 +2642,17 @@ jobs:
                     if (allOnC) break
                     await sleep(250)
                   }
+          END_OF_FILE
+      - name: Prepare drive.mjs
+        shell: bash
+        run: |
+          cat >> scripts/drive.mjs <<'END_OF_FILE'
                   await sleep(1500)
                 }
 
                 const roundStartIdx = session.readAgyEvents().length
                 const t0 = Date.now()
                 let switchATime = null
-          END_OF_FILE
-      - name: Prepare drive.mjs
-        shell: bash
-        run: |
-          cat >> scripts/drive.mjs <<'END_OF_FILE'
                 let switchBTime = null
                 let pA = null
                 let pB = null
@@ -2941,17 +2947,17 @@ jobs:
               }
 
               // Graceful quit + cold restart (stopping host so Orca restores all state & terminals from disk!)
+          END_OF_FILE
+      - name: Prepare drive.mjs
+        shell: bash
+        run: |
+          cat >> scripts/drive.mjs <<'END_OF_FILE'
               const stopRes = await session.stopGraceful(true)
               const preBoot2AgyIdx = session.readAgyEvents().length
               const preBoot2CodexIdx = session.readCodexEvents().length
               const preBoot2ClaudeIdx = session.readClaudeEvents().length
 
               await session.launch('k7-boot2')
-          END_OF_FILE
-      - name: Prepare drive.mjs
-        shell: bash
-        run: |
-          cat >> scripts/drive.mjs <<'END_OF_FILE'
               await sleep(2500)
 
               const hostAfter = session.verifyPackagedTerminalHost()

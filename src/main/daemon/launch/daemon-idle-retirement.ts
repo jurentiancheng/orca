@@ -4,6 +4,7 @@ import { safeCallback, toUnackedExitResult } from './daemon-cleanup-probes'
 import { DaemonOperationCanceledError } from './daemon-endpoint-adoption'
 import { waitForDaemonEndpointAndProcessDeadStatus } from './daemon-endpoint-exit-wait'
 import { DAEMON_SHUTDOWN_TIMEOUT_MS } from './daemon-shutdown-deadline'
+import { settleRetiredProviderRelayStartWithoutRelays } from '../../provider-relay/provider-relay-ownership'
 import type {
   CleanupDaemonForProtocolOptions,
   OrphanedDaemonCleanupResult
@@ -58,13 +59,16 @@ export async function confirmIdleRetirement(
       onLiveOwner: liveOwnerReporter(options)
     }
   )
-  return waitStatus === 'exited'
-    ? { cleaned: true, killedCount: 0, killedRelayCount: 0, idleOutcome: 'retired' }
-    : {
-        cleaned: false,
-        killedCount: 0,
-        idleOutcome: waitStatus === 'replaced' ? 'replaced' : 'retiring-timeout'
-      }
+  if (waitStatus === 'exited') {
+    // Retirement was dispatched and the daemon is gone; clear starts that hold no owned relay.
+    settleRetiredProviderRelayStartWithoutRelays(identity?.launchNonce)
+    return { cleaned: true, killedCount: 0, killedRelayCount: 0, idleOutcome: 'retired' }
+  }
+  return {
+    cleaned: false,
+    killedCount: 0,
+    idleOutcome: waitStatus === 'replaced' ? 'replaced' : 'retiring-timeout'
+  }
 }
 
 /** For a daemon whose connection dropped before it answered the retirement request. */
@@ -83,6 +87,11 @@ export async function checkUnansweredIdleRetirement(
       : IDLE_ERROR_EXIT_WAIT_MS,
     { expectedOwner: identity, onLiveOwner: liveOwnerReporter(options) }
   )
+  if (waitStatus === 'exited') {
+    // The retirement request was dispatched before the connection dropped; a proven exit
+    // clears starts that hold no owned relay (see settleRetiredProviderRelayStartWithoutRelays).
+    settleRetiredProviderRelayStartWithoutRelays(identity?.launchNonce)
+  }
   return toUnackedExitResult(waitStatus, 'retired')
 }
 

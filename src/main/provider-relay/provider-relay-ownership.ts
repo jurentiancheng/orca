@@ -169,3 +169,21 @@ export function providerRelayStartsCovered(instances: ReadonlySet<string | null>
 export function settleRetiredProviderRelayStart(instance: string): void {
   starts?.delete(instance)
 }
+
+/**
+ * A proven exit after a dispatched retirement clears only starts that hold no owned relay:
+ * the daemon was asked to retire and is gone, so a lost spawn reply cannot have started an agent.
+ * A start still carrying an owned relay keeps the census unverifiable — its agent may outlive the daemon.
+ */
+export function settleRetiredProviderRelayStartWithoutRelays(
+  instance: string | null | undefined
+): void {
+  if (!instance || !starts?.get(instance)) {
+    return
+  }
+  const start = starts.get(instance)!
+  if (start.relays.size > 0) {
+    return
+  }
+  starts.delete(instance)
+}

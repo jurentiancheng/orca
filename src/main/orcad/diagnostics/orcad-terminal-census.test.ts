@@ -253,6 +253,37 @@ describe.skipIf(process.platform === 'win32')('managed kept-chat census', () => 
     await expect(collectOrcadTerminalCensus(0)).resolves.toMatchObject({ liveSessions: 0 })
   })
 
+  it('censuses the replacement of a daemon proven exited after its idle retirement was dispatched', async () => {
+    const ownership = trackManagedProviderRelayOwnership()
+    cleanups.unshift(async () => ownership())
+    const retiring = await daemon()
+    const first = await retiring.start()
+    replaceDaemonProvider(first.adapter)
+    await expect(
+      spawnSettlingUnanswered(providerRelayChannel(first.client), 'lost-reply', async () => {
+        throw new DaemonRequestTimeoutError('spawn reply lost')
+      })
+    ).rejects.toThrow()
+    const request = first.client.request.bind(first.client)
+    vi.spyOn(first.client, 'request').mockImplementationOnce(async (...args) => {
+      // The daemon exits before its retirement answer reaches the sender.
+      await first.stop()
+      await rm(getDaemonPidPath(retiring.dir, PROTOCOL_VERSION), { force: true })
+      return request(...args)
+    })
+    await expect(
+      cleanupDaemonForProtocol(retiring.dir, PROTOCOL_VERSION, undefined, {
+        idleOnly: true,
+        existingClient: first.client,
+        // The fixture daemon shares this live process, so an exited process stands in for its pid.
+        observedPid: spawnSync(process.execPath, ['--version']).pid
+      })
+    ).resolves.toMatchObject({ idleOutcome: 'retired' })
+    expect(providerRelayStartsCovered(new Set())).toBe(true)
+    replaceDaemonProvider((await retiring.start()).adapter)
+    await expect(collectOrcadTerminalCensus(0)).resolves.toMatchObject({ liveSessions: 0 })
+  })
+
   it('stays unverifiable when a daemon with a chat agent dies before answering idle retirement', async () => {
     const ownership = trackManagedProviderRelayOwnership()
     cleanups.unshift(async () => ownership())
